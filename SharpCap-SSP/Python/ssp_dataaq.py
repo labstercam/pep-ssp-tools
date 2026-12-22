@@ -6,7 +6,7 @@ Main data acquisition window for SharpCap-SSP.
 Replicates SSPDataq3 functionality.
 
 Author: pep-ssp-tools project
-Version: 0.1.6
+Version: 0.2.0
 """
 
 import clr
@@ -54,6 +54,7 @@ import ssp_comm
 import ssp_dialogs
 import night_mode
 import ssp_catalog
+import ssp_sequence
 
 
 class SSPDataAcquisitionWindow(Form):
@@ -141,6 +142,30 @@ class SSPDataAcquisitionWindow(Form):
         # Added for memory test - re-entrancy guard for trial mode, which runs
         # without disabling the START button
         self._trial_busy = False
+        # Added for the sequence engine - set when a sequence run is aborted
+        # (STOP SEQUENCE) or when the window is closing. Checked alongside
+        # _closing in take_reading and the count loop. Always False outside a
+        # sequence run, so the manual START path is unaffected.
+        self._sequence_abort = False
+        # Sequence engine state (Phase 2 - automated PEP runs)
+        self.sequence = None              # currently loaded PEPSequence (or None)
+        self._sequence = None             # the sequence being run
+        self._sequence_running = False
+        self._sequence_paused = False     # Pause/Resume (holds between steps)
+        self._sequence_obs_count = 0
+        self._sequence_start = None
+        self._sequence_step_index = 0
+        self._sequence_steps_total = 0
+        # The star the mount was last GOTO'd to (a real Var/Comp/Check/RA-Dec
+        # star, never a sky/offset position). SKY/OFFSET steps anchor their
+        # offset on this star instead of always on the variable star. Reset
+        # whenever a new target is selected.
+        self._last_goto_star = None
+        # Compulsory autosave state (one .raw + .tab file per target)
+        self._autosave_key = None
+        self._autosave_raw = None
+        self._autosave_tab = None
+        self._autosave_header_written = False
         # Added for memory test (Phase 2) - cached bold Font for the target
         # label, created on first use and disposed in _on_form_closed
         self._target_label_font = None
@@ -211,7 +236,6 @@ class SSPDataAcquisitionWindow(Form):
         
         script_item = ToolStripMenuItem("Open Script File")
         script_item.Click += self._on_open_script
-        script_item.Enabled = False  # Disabled for now
         file_menu.DropDownItems.Add(script_item)
         
         file_menu.DropDownItems.Add(ToolStripSeparator())
@@ -293,6 +317,45 @@ class SSPDataAcquisitionWindow(Form):
         catalog_menu.DropDownItems.Add(reload_catalog_item)
         
         menu_strip.Items.Add(catalog_menu)
+        
+        # Sequence Menu (Phase 2 - automated PEP runs)
+        sequence_menu = ToolStripMenuItem("Sequence")
+        
+        run_seq_item = ToolStripMenuItem("Run Sequence")
+        run_seq_item.Click += self._on_run_sequence
+        sequence_menu.DropDownItems.Add(run_seq_item)
+        
+        stop_seq_item = ToolStripMenuItem("Stop Sequence")
+        stop_seq_item.Click += self._on_stop_sequence
+        sequence_menu.DropDownItems.Add(stop_seq_item)
+        
+        self.pause_seq_item = ToolStripMenuItem("Pause Sequence")
+        self.pause_seq_item.Click += self._on_pause_sequence
+        sequence_menu.DropDownItems.Add(self.pause_seq_item)
+        
+        sequence_menu.DropDownItems.Add(ToolStripSeparator())
+        
+        load_seq_item = ToolStripMenuItem("Load Sequence...")
+        load_seq_item.Click += self._on_load_sequence
+        sequence_menu.DropDownItems.Add(load_seq_item)
+        
+        edit_seq_item = ToolStripMenuItem("Edit Sequence...")
+        edit_seq_item.Click += self._on_edit_sequence
+        sequence_menu.DropDownItems.Add(edit_seq_item)
+        
+        load_tmpl_menu = ToolStripMenuItem("Load Template")
+        for tmpl_name in ssp_sequence.build_templates().keys():
+            tmpl_item = ToolStripMenuItem(tmpl_name)
+            tmpl_item.Click += (lambda sender, event, n=tmpl_name:
+                                self._on_load_template(n))
+            load_tmpl_menu.DropDownItems.Add(tmpl_item)
+        sequence_menu.DropDownItems.Add(load_tmpl_menu)
+        
+        export_seq_item = ToolStripMenuItem("Export Sequence...")
+        export_seq_item.Click += self._on_export_sequence
+        sequence_menu.DropDownItems.Add(export_seq_item)
+        
+        menu_strip.Items.Add(sequence_menu)
         
         self.MainMenuStrip = menu_strip
         self.Controls.Add(menu_strip)
@@ -511,7 +574,11 @@ class SSPDataAcquisitionWindow(Form):
         status_label.Text = "Status:"
         status_label.Location = Point(x, y)
         status_label.Size = Size(820, 25)
+        status_label.AutoEllipsis = True  # the running step text may be long
         self.Controls.Add(status_label)
+        # Kept as an attribute so the current sequence step can be shown next to
+        # it while a sequence runs (see _set_step_label / _update_step_status).
+        self.status_label = status_label
         self.status_text = TextBox()
         self.status_text.Location = Point(x, y + 20)
         self.status_text.Size = Size(820, 20)
@@ -590,6 +657,42 @@ class SSPDataAcquisitionWindow(Form):
             self.plate_solve_sync_checkbox.BringToFront()  # Raise AFTER Add - z-order requires it
         else:
             pass
+
+        # RUN SEQ / STOP buttons (Phase 2) - created in SharpCap and standalone
+        if self.config.get('sequence_enable_run_button', 1):
+            run_y = self.start_button.Location.Y
+            if self.sharpcap_available and hasattr(self, 'goto_stage_button'):
+                run_x = (self.goto_stage_button.Location.X +
+                         self.goto_stage_button.Size.Width + 10)
+            else:
+                run_x = (self.start_button.Location.X +
+                         self.start_button.Size.Width + 10)
+            self.run_seq_button = Button()
+            self.run_seq_button.Text = "RUN SEQ"
+            self.run_seq_button.Location = Point(run_x, run_y)
+            self.run_seq_button.Size = Size(100, 30)
+            self.run_seq_button.Click += self._on_run_sequence
+            self.Controls.Add(self.run_seq_button)
+            self.run_seq_button.BringToFront()  # Raise AFTER Add - z-order requires it
+
+            self.stop_seq_button = Button()
+            self.stop_seq_button.Text = "STOP"
+            self.stop_seq_button.Location = Point(run_x + 110, run_y)
+            self.stop_seq_button.Size = Size(80, 30)
+            self.stop_seq_button.Enabled = False
+            self.stop_seq_button.Click += self._on_stop_sequence
+            self.Controls.Add(self.stop_seq_button)
+            self.stop_seq_button.BringToFront()  # Raise AFTER Add - z-order requires it
+
+            # PAUSE / RESUME - holds the run between steps (see _on_pause_sequence)
+            self.pause_seq_button = Button()
+            self.pause_seq_button.Text = "PAUSE"
+            self.pause_seq_button.Location = Point(run_x + 200, run_y)
+            self.pause_seq_button.Size = Size(90, 30)
+            self.pause_seq_button.Enabled = False
+            self.pause_seq_button.Click += self._on_pause_sequence
+            self.Controls.Add(self.pause_seq_button)
+            self.pause_seq_button.BringToFront()  # Raise AFTER Add - z-order requires it
     
     def _update_time_display(self, sender, event):
         """Update time display."""
@@ -621,6 +724,38 @@ class SSPDataAcquisitionWindow(Form):
         self.status_text.Text = "[" + timestamp + "] " + message
         self.status_text.Refresh()  # Force immediate UI update
         Application.DoEvents()  # Process pending UI events
+
+    def _describe_step(self, step):
+        """Return a short one-line description of a sequence step.
+
+        Uses the same rendering the editor's step list uses
+        (``ssp_sequence._step_to_text``), e.g. ``GOTO, C`` or
+        ``SKY, label=SKYLAST, offset=0.0,0.25``. Falls back to the step kind
+        if the renderer is unavailable.
+        """
+        try:
+            return ssp_sequence._step_to_text(step)
+        except Exception:
+            return str(getattr(step, 'kind', ''))
+
+    def _set_step_label(self, text=None):
+        """Show (or clear) the current sequence step next to the "Status:" label.
+
+        Args:
+            text: a short step description (see _describe_step); None/empty
+                  restores the bare "Status:" label.
+
+        Safe to call when no label control exists (e.g. the executor tests bind
+        the real methods onto a fake window): it becomes a no-op.
+        """
+        label = getattr(self, 'status_label', None)
+        if label is None:
+            return
+        try:
+            label.Text = "Status:" if not text else "Status: %s" % text
+            label.Refresh()  # Force immediate UI update
+        except Exception:
+            pass
     
     def _on_data_doubleclick_old_buggy(self, sender, event):
         """Original buggy version of handle double-click on data listbox to edit notes."""
@@ -1029,6 +1164,111 @@ class SSPDataAcquisitionWindow(Form):
                 for i in range(self.data_saved_count, len(self.saved_data_tab)):
                     f.write(self.saved_data_tab[i] + "\n")
     
+    # --- Compulsory autosave (one .raw + .tab per target) ---------------------
+
+    def _autosave_header_info(self):
+        """Header info built from config (no dialog - autosave is silent)."""
+        return {
+            'telescope': self.config.get('telescope_name', '') or '',
+            'observer': self.config.get('observer_name', '') or '',
+            'conditions': self.config.get('last_conditions', '') or '',
+        }
+
+    def _autosave_target(self, object_val):
+        """Name used in the autosave filename: the session target star."""
+        try:
+            if self.current_target and self.current_target.variable:
+                return self.current_target.variable.name
+        except Exception:
+            pass
+        return object_val or "SSP"
+
+    def _autosave_dir(self):
+        """Directory for autosave files: last used data dir, else config dir."""
+        d = self.config.get('last_data_directory', '')
+        if not d:
+            try:
+                d = self.config.config_dir
+            except Exception:
+                d = None
+        if not d:
+            d = Path.GetTempPath()
+        return d
+
+    def _autosave_safe(self, name):
+        """Sanitise a target name for use in a filename."""
+        bad = r'<>:"/\|?*'
+        out = ''.join(('_' if ch in bad else ch) for ch in str(name))
+        return out.replace(' ', '_').strip('_') or 'SSP'
+
+    def _autosave_start(self, target):
+        """Return (raw_path, tab_path) for a new timestamped autosave file pair."""
+        stamp = DateTime.UtcNow.ToString("yyMMdd-HHmmss")
+        base = "%s-%s" % (stamp, self._autosave_safe(target))
+        folder = self._autosave_dir()
+        return (Path.Combine(folder, base + ".raw"),
+                Path.Combine(folder, base + ".tab"))
+
+    def _write_autosave_raw_header(self, filename, ut_date_header, header):
+        file_only = Path.GetFileName(filename)
+        with open(filename, 'w') as f:
+            f.write(" FILENAME=" + file_only.upper() +
+                    "       RAW OUTPUT DATA FROM SSP DATA ACQUISITION PROGRAM\n")
+            f.write(" UT DATE= " + ut_date_header + "   TELESCOPE= " +
+                    header['telescope'].upper() + "      OBSERVER= " +
+                    header['observer'].upper() + "\n")
+            f.write(" CONDITIONS= " + header['conditions'].upper() + "\n")
+            f.write(" MO-DY-YEAR    UT    CAT  OBJECT         F  "
+                    "----------COUNTS---------- INT SCLE COMMENTS\n")
+
+    def _write_autosave_tab_header(self, filename, ut_date_header, header):
+        file_only = Path.GetFileName(filename)
+        with open(filename, 'w') as f:
+            f.write(" FILENAME=" + file_only.upper() +
+                    "       RAW OUTPUT DATA FROM SSP DATA ACQUISITION PROGRAM\n")
+            f.write(" UT DATE= " + ut_date_header + "   TELESCOPE= " +
+                    header['telescope'].upper() + "      OBSERVER= " +
+                    header['observer'].upper() + "\n")
+            f.write(" CONDITIONS= " + header['conditions'].upper() + "\n")
+            f.write("CAT\tOBJECT\tF\tMO-DY-YEAR\tUT\tCOUNT1\tCOUNT2\tCOUNT3\t"
+                    "COUNT4\tINT\tSCLE\tCOMMENTS\n")
+
+    def _autosave_reading(self, object_val, data_line, data_line_tab):
+        """Silently append one reading to the per-target .raw and .tab files.
+
+        Compulsory and non-blocking: never shows a dialog. Files are opened,
+        appended and closed on every call and no buffers are retained, so it does
+        not accumulate memory over a long run. A failure is reported on the
+        status line only (the run is never interrupted).
+        """
+        try:
+            target = self._autosave_target(object_val)
+            if target != getattr(self, '_autosave_key', None):
+                # New target -> start a fresh timestamped file pair
+                self._autosave_key = target
+                self._autosave_raw, self._autosave_tab = self._autosave_start(target)
+                self._autosave_header_written = False
+
+            if not self._autosave_header_written:
+                ut_date_header = DateTime.UtcNow.ToString("MM/dd/yyyy")
+                header = self._autosave_header_info()
+                self._write_autosave_raw_header(self._autosave_raw, ut_date_header, header)
+                self._write_autosave_tab_header(self._autosave_tab, ut_date_header, header)
+                self._autosave_header_written = True
+
+            with open(self._autosave_raw, 'a') as f:
+                f.write(" " + data_line + "\n")
+            with open(self._autosave_tab, 'a') as f:
+                f.write(data_line_tab + "\n")
+
+            self._update_status("Autosaved: " + Path.GetFileName(self._autosave_raw))
+        except Exception as e:
+            # Never block the run - report on the status line and continue
+            try:
+                self._update_status("Autosave failed: " + str(e))
+            except Exception:
+                pass
+
     def _on_clear_data(self, sender, event):
         """Handle Clear Data menu item."""
         if len(self.data_array) == 0:
@@ -1043,12 +1283,31 @@ class SSPDataAcquisitionWindow(Form):
             self.data_saved_count = 0  # Reset saved count
             self.data_notes = {}  # Clear notes dictionary
             self.data_listbox.Items.Clear()
+            # Start a fresh autosave file for the next reading
+            self._autosave_key = None
             self._update_status("Data array cleared")
     
     def _on_open_script(self, sender, event):
-        """Handle Open Script File menu item."""
-        MessageBox.Show("Script functionality not yet implemented", "Open Script", 
-                       MessageBoxButtons.OK, MessageBoxIcon.Information)
+        """Load a .ssp-style sequence file (revives the legacy script menu)."""
+        dialog = OpenFileDialog()
+        dialog.Filter = ("SSP sequence files (*.ssp;*.txt)|*.ssp;*.txt|"
+                         "All files (*.*)|*.*")
+        dialog.Title = "Open Sequence File"
+        if dialog.ShowDialog(self) != DialogResult.OK:
+            return
+        try:
+            seq = ssp_sequence.load_ssp_text(dialog.FileName)
+        except Exception as e:
+            MessageBox.Show("Could not load sequence:\n" + str(e),
+                            "Open Sequence",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error)
+            return
+        self.sequence = seq
+        self.config.set('last_sequence_name', seq.name)
+        self.config.save()
+        self._update_status("Loaded sequence '%s' (%d steps)"
+                            % (seq.name, seq.get_count()))
+        self._warn_missing_targets(seq, context="loaded")
     
     def _on_quit(self, sender, event):
         """Handle Quit menu item."""
@@ -1673,13 +1932,11 @@ class SSPDataAcquisitionWindow(Form):
 
     def _on_start(self, sender, event):
         """Handle START button click.
-        
-        Implements data collection following SSPDataq [Get_Counts] logic:
-        1. Record UT date/time at start
-        2. Set gain on photometer  
-        3. Get count readings for specified interval
-        4. Format and display data
-        5. Store in data arrays
+
+        Thin wrapper over take_reading(): reads the UI, resolves the object name
+        and catalog code, then delegates the measurement. The measurement logic
+        lives in take_reading() / _collect_counts() so the sequence engine can
+        drive it with explicit parameters (see SEQUENCER_DEVELOPMENT.md).
         """
         if not self.comm.is_connected:
             self._update_status("Error: Not connected to photometer. Use Setup -> Connect to SSP")
@@ -1722,66 +1979,176 @@ class SSPDataAcquisitionWindow(Form):
                           MessageBoxButtons.OK, MessageBoxIcon.Information)
             return
         
+        # Disable button during collection
+        self.start_button.Enabled = False
+        self.start_button.Text = "WAIT"
+        try:
+            self.take_reading(object_val, catalog_code, filter_val, gain_val,
+                              integ_val, interval_val, mode_val)
+        finally:
+            # Re-enable only when the window is not closing (matches the
+            # original, which left the button disabled after a mid-loop close).
+            if not self._closing:
+                self.start_button.Text = "START"
+                self.start_button.Enabled = True
+        
+    def take_reading(self, object_val, catalog_code, filter_val, gain_val,
+                     integ_val, interval_val, mode_val="slow", append=True,
+                     headless=False):
+        """Perform one PEP measurement and record it.
+
+        Extracted from the original _on_start so the sequence engine can drive a
+        measurement with explicit parameters. Reads/writes the same data arrays
+        as _on_start, so File -> Save Data is unchanged.
+
+        Args:
+            object_val: Object name for the data line (already resolved, i.e.
+                        without the "(Comp)"/"(Check)" display suffixes)
+            catalog_code: Single-character catalog code (blank for SKY labels)
+            filter_val: Filter name
+            gain_val: Gain (1/10/100)
+            integ_val: Integration time in seconds
+            interval_val: Number of counts (1-8; 6 and 8 are binned to 3/4)
+            mode_val: Count mode (currently only "slow")
+            append: When True, append the reading to the data arrays
+            headless: When True (sequence engine), suppress modal dialogs and
+                      log warnings instead (NFR-3)
+
+        Returns:
+            (ok, data_line): ok is True when a reading was recorded.
+        """
+        # Bail out if the window is closing or a sequence abort was requested
+        if self._closing or self._sequence_abort:
+            return (False, None)
+
+        integ_ms = int(integ_val * 1000)  # Convert to milliseconds
+
         # === CRITICAL: Set ALL SSP parameters before data collection ===
         # This ensures SSP hardware is synchronized with UI settings
         # Matches SSPDataq behavior where settings are sent when changed
-        
+
         # Set integration time on photometer (must be done before counts)
         success, msg = self.comm.set_integration(integ_ms)
         if not success:
             self._update_status("Error setting integration time: " + msg)
-            MessageBox.Show("Failed to set integration time:\n" + msg, "SSP Configuration Error",
-                          MessageBoxButtons.OK, MessageBoxIcon.Error)
-            return
-        
-        # Set gain on photometer
-        success, msg = self.comm.set_gain(gain_val)
+            if not headless:
+                MessageBox.Show("Failed to set integration time:\n" + msg, "SSP Configuration Error",
+                              MessageBoxButtons.OK, MessageBoxIcon.Error)
+            return (False, None)
+
+        # Set gain on photometer. Coerce to int: the combo/step value may be a
+        # string, and set_gain compares against the ints 1/10/100.
+        try:
+            gain_int = int(gain_val)
+        except (ValueError, TypeError):
+            gain_int = 0
+        success, msg = self.comm.set_gain(gain_int)
         if not success:
             self._update_status("Error setting gain: " + msg)
-            MessageBox.Show("Failed to set gain:\n" + msg, "SSP Configuration Error",
-                          MessageBoxButtons.OK, MessageBoxIcon.Error)
-            return
-        
+            if not headless:
+                MessageBox.Show("Failed to set gain:\n" + msg, "SSP Configuration Error",
+                              MessageBoxButtons.OK, MessageBoxIcon.Error)
+            return (False, None)
+
         # Set filter position (if automated mode)
         auto_manual = self.config.get('auto_manual', 'M')
         if auto_manual == 'A' and filter_val != "" and filter_val.lower() != "home":
-            # Get filter position from current combo selection
-            filter_position = self.filter_combo.SelectedIndex + 1
-            if 1 <= filter_position <= 6:
+            filter_position = self._filter_position_for_name(filter_val)
+            if filter_position is not None and 1 <= filter_position <= 6:
                 success, retry_count, msg = self.comm.select_filter(filter_position)
                 if not success:
                     self._update_status("Warning: Filter position not confirmed - " + msg)
-                    # Don't abort - allow user to continue (filter might already be in position)
-                    result = MessageBox.Show(
-                        "Could not confirm filter position:\n" + msg + "\n\nContinue anyway?",
-                        "Filter Warning", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
-                    if result == DialogResult.No:
-                        return
-        
-        # Disable button during collection
-        self.start_button.Enabled = False
-        self.start_button.Text = "WAIT"
-        
+                    if not headless:
+                        # Don't abort - allow user to continue (filter might
+                        # already be in position)
+                        result = MessageBox.Show(
+                            "Could not confirm filter position:\n" + msg + "\n\nContinue anyway?",
+                            "Filter Warning", MessageBoxButtons.YesNo, MessageBoxIcon.Warning)
+                        if result == DialogResult.No:
+                            return (False, None)
+
         # Show initial status message (matches original)
         self._update_status("Getting count data for " + filter_val + " filter - please wait")
-        
-        # Record start time (UT)
+
+        # Record start time (UT) BEFORE the count loop (matches original)
         ut_start = DateTime.UtcNow
-        
-        # Collect counts for specified interval
+
+        # Collect counts for the specified interval (retry + 6/8 binning inside)
+        counts, binning = self._collect_counts(integ_val, interval_val, integ_ms)
+        if counts is None:
+            # Aborted mid-loop (window closing / sequence abort)
+            return (False, None)
+
+        # Calculate mid-point timestamp (matches original SSPDataq [UTtimeCorrected])
+        # Original: MidCount = int((IntervalRecord * (Integ/1000))/2)
+        # Then adds MidCount seconds to recorded UT time.
+        # Correct the total integration time for 6 or 8 readings (sum of pairs)
+        # by multiplying by the binning.
+        total_integration_sec = len(counts) * integ_val * binning
+        mid_count_sec = int(total_integration_sec / 2.0)
+        ut_midpoint = ut_start.AddSeconds(mid_count_sec)
+        ut_date_str = ut_midpoint.ToString("MM-dd-yyyy")
+        ut_time_str = ut_midpoint.ToString("HH:mm:ss")
+
+        # Integration string: matches the original f"{float(integ_text) * binning:0.2f}"
+        integ_str = "%.2f" % (float(integ_val) * binning)
+
+        # Format data for display and storage (final summary line)
+        # Format: "MM-DD-YYYY HH:MM:SS C OBJECTNAME F XXXXX XXXXX XXXXX XXXXX II GG NOTES"
+        data_line = self._format_data_line(
+            ut_date_str, ut_time_str, catalog_code, object_val,
+            filter_val, counts, integ_str, str(gain_val)
+        )
+        # Tab format data line
+        data_line_tab = self._format_data_line_tab(
+            ut_date_str, ut_time_str, catalog_code, object_val,
+            filter_val, counts, integ_str, str(gain_val)
+        )
+
+        if append:
+            # Add to data arrays
+            self.saved_data.append(data_line)
+            self.saved_data_tab.append(data_line_tab)
+            self.data_array.insert(0, data_line)  # Insert at beginning for reverse display
+
+            # Add to listbox (display in reverse chronological order)
+            self.data_listbox.Items.Insert(0, data_line)
+
+            # Compulsory silent autosave: append this reading to the per-target
+            # .raw and .tab files (never prompts, never blocks the run)
+            self._autosave_reading(object_val, data_line, data_line_tab)
+
+        self._update_status("Data collection complete - " + str(len(counts)) + " readings." + (" Binned: " + str(binning == 2) if binning == 2 else ""))
+
+        # Added for memory test - print memory stats after each completed reading
+        self._mem_reading_count += 1
+        self._print_memory_stats(self._mem_reading_count)
+
+        return (True, data_line)
+    
+    def _collect_counts(self, integ_val, interval_val, integ_ms):
+        """Collect `interval_val` slow counts; bin 6/8 to 3/4 readings.
+
+        Extracted from the original _on_start count loop (including the single
+        retry and the 6/8 pair-binning). Returns (counts, binning), or
+        (None, 1) when the window is closing or a sequence abort was requested
+        mid-loop. The abort check is deliberately placed before the binning
+        step, which indexes counts in pairs (a mid-loop break would otherwise
+        leave a short list and raise IndexError).
+        """
         counts = []
-        # Indicate if values are binned by summing pairs for special 6 or 8 intervals
         binning = 1
         if interval_val in [6, 8]:
             binning = 2  # Sum pairs of counts for 6 or 8 intervals
 
         for i in range(interval_val):
             # Added for memory test - stop if the window started closing while
-            # the integration wait was pumping messages
-            if self._closing:
-                break
+            # the integration wait was pumping messages (also covers a sequence
+            # abort, which must not touch controls that are being disposed)
+            if self._closing or self._sequence_abort:
+                return (None, 1)
             success, count_str, error_msg = self.comm.get_slow_count(integ_ms)
-            
+
             if success:
                 counts.append(count_str)
                 # Display count as it's collected (matches original: "Count 1 = 00496")
@@ -1796,60 +2163,44 @@ class SSPDataAcquisitionWindow(Form):
                 else:
                     self._update_status("Failed to get count after retry")
                     counts.append("00000")  # Insert zero on failure
-        
-        # Added for memory test - if the window is closing, stop before any
-        # further control access or data formatting. The binning step below
-        # indexes pairs, which a mid-loop break would not have produced.
-        if self._closing:
-            return
-        
-        # Special treatement when  of 6 or 8 is chosen.
-        # Sum pairs of counts to reduce to 3 or 4 readings, respectively so that it conforms to the standard output
-        # This enables, say, 5s integrations for bright stars instead of 10s to avoid saturation
-        # but keeps the output to 3 or 4 values
+
+        # Added for memory test - if the window is closing (or a sequence abort
+        # was requested), stop before the binning step below, which indexes
+        # counts in pairs and would raise IndexError on a short list.
+        if self._closing or self._sequence_abort:
+            return (None, 1)
+
+        # Special treatment when 6 or 8 is chosen: sum pairs of counts to reduce
+        # to 3 or 4 readings so the output conforms to the standard. This
+        # enables, say, 5s integrations for bright stars instead of 10s to avoid
+        # saturation while keeping the output to 3 or 4 values.
         if binning == 2:
             counts = [str(int(counts[i]) + int(counts[i+1])) for i in range(0, len(counts), 2)]
 
-        # Re-enable button
-        self.start_button.Text = "START"
-        self.start_button.Enabled = True
-        
-        # Calculate mid-point timestamp (matches original SSPDataq [UTtimeCorrected])
-        # Original: MidCount = int((IntervalRecord * (Integ/1000))/2)
-        # Then adds MidCount seconds to recorded UT time
-        # Correct integration total time for 6 or 8 readings (sum of pairs) by multiplying by the binning
-        total_integration_sec = len(counts) * integ_val * binning
-        mid_count_sec = int(total_integration_sec / 2.0)
-        ut_midpoint = ut_start.AddSeconds(mid_count_sec)
-        ut_date_str = ut_midpoint.ToString("MM-dd-yyyy")
-        ut_time_str = ut_midpoint.ToString("HH:mm:ss")
-        
-        # Format data for display and storage (final summary line)
-        # Format: "MM-DD-YYYY HH:MM:SS C OBJECTNAME F XXXXX XXXXX XXXXX XXXXX II GG NOTES"
-        data_line = self._format_data_line(
-            ut_date_str, ut_time_str, catalog_code, object_val,
-            filter_val, counts, f"{float(integ_text) * binning:0.2f}", str(gain_val)
-        )
-        # Tab format data line
-        data_line_tab = self._format_data_line_tab(
-            ut_date_str, ut_time_str, catalog_code, object_val,
-            filter_val, counts, f"{float(integ_text) * binning:0.2f}", str(gain_val)
-        )
-        
-        # Add to data arrays
-        self.saved_data.append(data_line)
-        self.saved_data_tab.append(data_line_tab)
-        self.data_array.insert(0, data_line)  # Insert at beginning for reverse display
-        
-        # Add to listbox (display in reverse chronological order)
-        self.data_listbox.Items.Insert(0, data_line)
-        
-        self._update_status("Data collection complete - " + str(len(counts)) + " readings." + (" Binned: " + str(binning == 2) if binning == 2 else ""))
-        
-        # Added for memory test - print memory stats after each completed reading
-        self._mem_reading_count += 1
-        self._print_memory_stats(self._mem_reading_count)
-    
+        return (counts, binning)
+
+    def _filter_position_for_name(self, filter_name):
+        """Return the 1-based hardware position of a filter, else None.
+
+        Maps a filter *name* to its slider position on the active filter bar so
+        the sequence engine can name a filter directly. The manual path used the
+        combo index, which equals this position because the combo is populated in
+        bar order. "Home" and any name not on the active bar return None so no
+        position command is sent.
+        """
+        try:
+            active_bar = self.config.get('active_filter_bar', 1)
+            filter_bars = self.config.get('filter_bars', [])
+            bar_index = active_bar - 1
+            if 0 <= bar_index < len(filter_bars):
+                names = filter_bars[bar_index]
+                for i in range(len(names)):
+                    if str(names[i]) == str(filter_name):
+                        return i + 1
+        except Exception:
+            pass
+        return None
+
     def _do_trial_mode(self, filter_val, gain_val, integ_ms):
         """Execute trial mode (single test reading).
         
@@ -2083,94 +2434,105 @@ class SSPDataAcquisitionWindow(Form):
         self._log_memory_point("After StarSelectionDialog", force_gc=True)
         
         if result == DialogResult.OK and dialog.selected_target:
-            target = dialog.selected_target
-            
-            # Clean up extinction stars and restore normal object list
-            # Remove all items except the base ones (New Object, SKY, SKYNEXT, SKYLAST, CATALOG)
-            self.updating_object_combo = True
-            
-            base_items = ["New Object", "SKY", "SKYNEXT", "SKYLAST", "CATALOG"]
-            items_to_remove = []
-            
-            # Find items that need to be removed
+            self._apply_target(dialog.selected_target)
+
+    def _apply_target(self, target):
+        """Load a Var/Comp/Check catalog target into the Object dropdown.
+
+        Shared by the manual 'Select Star' dialog and the sequence TARGET
+        step: sets current_target, rebuilds the Object dropdown (base items
+        left untouched) and refreshes the target label and GOTO buttons.
+        """
+        # Clean up extinction stars and restore normal object list
+        # Remove all items except the base ones (New Object, SKY, SKYNEXT, SKYLAST, CATALOG)
+        self.updating_object_combo = True
+
+        base_items = ["New Object", "SKY", "SKYNEXT", "SKYLAST", "CATALOG"]
+        items_to_remove = []
+
+        # Find items that need to be removed
+        for i in range(self.object_combo.Items.Count):
+            item_text = str(self.object_combo.Items[i])
+            if item_text not in base_items:
+                items_to_remove.append(item_text)
+
+        # Remove non-base items
+        for item in items_to_remove:
+            self.object_combo.Items.Remove(item)
+
+        # Clear star name mapping for removed items
+        for item in items_to_remove:
+            if item in self.star_name_map:
+                del self.star_name_map[item]
+
+        # Store the selected target for GOTO functionality
+        self.current_target = target
+        # A new target invalidates the 'last GOTO' anchor (it belonged to the
+        # previous target's stars), so a SKY/OFFSET step falls back to the new
+        # variable star until the next star GOTO.
+        self._last_goto_star = None
+
+        # Enable GOTO button if in SharpCap mode
+        if self.sharpcap_available and hasattr(self, 'goto_button'):
+            self.goto_button.Enabled = True
+        elif self.sharpcap_available:
+            pass
+        else:
+            pass
+
+        # Enable two-stage GOTO button (has both Comp and Var stars) and reset to Comp
+        self.auto_goto_stage = 'comp'
+        if self.sharpcap_available and hasattr(self, 'goto_stage_button'):
+            self.goto_stage_button.Text = "GOTO Comp"
+            self.goto_stage_button.Enabled = True
+
+        # Update the current target label
+        self.current_target_label.Text = "Current Target: Var=%s | Comp=%s | Check=%s" % (
+            target.variable.name,
+            target.comparison.name,
+            target.check.name)
+        self.current_target_label.ForeColor = Color.DarkGreen
+        # Added for memory test (Phase 2) - reuse the cached font
+        self.current_target_label.Font = self._get_target_label_bold_font()
+
+        # Prepare display names and actual names
+        var_display = target.variable.name
+        var_actual = target.variable.name
+        comp_display = target.comparison.name + " (Comp)"
+        comp_actual = target.comparison.name
+        check_display = target.check.name + " (Check)"
+        check_actual = target.check.name
+
+        # Store mapping: display_name -> (actual_name, catalog_type)
+        # catalog_type: 'V'=Var, 'C'=Comp, 'K'=Check
+        self.star_name_map[var_display] = (var_actual, 'V')
+        self.star_name_map[comp_display] = (comp_actual, 'C')
+        self.star_name_map[check_display] = (check_actual, 'K')
+
+        # Helper function to add unique item
+        def add_unique_item(item_name):
             for i in range(self.object_combo.Items.Count):
-                item_text = str(self.object_combo.Items[i])
-                if item_text not in base_items:
-                    items_to_remove.append(item_text)
-            
-            # Remove non-base items
-            for item in items_to_remove:
-                self.object_combo.Items.Remove(item)
-            
-            # Clear star name mapping for removed items
-            for item in items_to_remove:
-                if item in self.star_name_map:
-                    del self.star_name_map[item]
-            
-            # Store the selected target for GOTO functionality
-            self.current_target = target
-            
-            # Enable GOTO button if in SharpCap mode
-            if self.sharpcap_available and hasattr(self, 'goto_button'):
-                self.goto_button.Enabled = True
-            elif self.sharpcap_available:
-                pass
-            else:
-                pass
-            
-            # Enable two-stage GOTO button (has both Comp and Var stars) and reset to Comp
-            self.auto_goto_stage = 'comp'
-            if self.sharpcap_available and hasattr(self, 'goto_stage_button'):
-                self.goto_stage_button.Text = "GOTO Comp"
-                self.goto_stage_button.Enabled = True
-            
-            # Update the current target label
-            self.current_target_label.Text = "Current Target: Var=%s | Comp=%s | Check=%s" % (
-                target.variable.name,
-                target.comparison.name,
-                target.check.name)
-            self.current_target_label.ForeColor = Color.DarkGreen
-            # Added for memory test (Phase 2) - reuse the cached font
-            self.current_target_label.Font = self._get_target_label_bold_font()
-            
-            # Prepare display names and actual names
-            var_display = target.variable.name
-            var_actual = target.variable.name
-            comp_display = target.comparison.name + " (Comp)"
-            comp_actual = target.comparison.name
-            check_display = target.check.name + " (Check)"
-            check_actual = target.check.name
-            
-            # Store mapping: display_name -> (actual_name, catalog_type)
-            # catalog_type: 'V'=Var, 'C'=Comp, 'K'=Check
-            self.star_name_map[var_display] = (var_actual, 'V')
-            self.star_name_map[comp_display] = (comp_actual, 'C')
-            self.star_name_map[check_display] = (check_actual, 'K')
-            
-            # Helper function to add unique item
-            def add_unique_item(item_name):
-                for i in range(self.object_combo.Items.Count):
-                    if str(self.object_combo.Items[i]) == item_name:
-                        return i  # Already exists
-                self.object_combo.Items.Add(item_name)
-                return self.object_combo.Items.Count - 1
-            
-            # Add all three stars
-            var_index = add_unique_item(var_display)
-            comp_index = add_unique_item(comp_display)
-            check_index = add_unique_item(check_display)
-            
-            # Select the variable star by default
-            self.object_combo.SelectedIndex = var_index
-            
-            # Re-enable event handling
-            self.updating_object_combo = False
-            
-            # Auto-set catalog to Var
-            self._set_catalog_for_object(var_display)
-            
-            self._update_status("Added target stars: %s, %s, %s - Variable selected" % (
-                var_display, comp_display, check_display))
+                if str(self.object_combo.Items[i]) == item_name:
+                    return i  # Already exists
+            self.object_combo.Items.Add(item_name)
+            return self.object_combo.Items.Count - 1
+
+        # Add all three stars
+        var_index = add_unique_item(var_display)
+        comp_index = add_unique_item(comp_display)
+        check_index = add_unique_item(check_display)
+
+        # Select the variable star by default
+        self.object_combo.SelectedIndex = var_index
+
+        # Re-enable event handling
+        self.updating_object_combo = False
+
+        # Auto-set catalog to Var
+        self._set_catalog_for_object(var_display)
+
+        self._update_status("Added target stars: %s, %s, %s - Variable selected" % (
+            var_display, comp_display, check_display))
     
     def _on_object_changed(self, sender, event):
         """Handle object selection change - auto-set catalog type."""
@@ -2323,6 +2685,8 @@ class SSPDataAcquisitionWindow(Form):
             
             # Create pseudo target with only variable set
             self.current_target = TargetTriple(variable=pseudo_var, comparison=None, check=None)
+            # New target: clear the 'last GOTO' anchor (see _apply_target)
+            self._last_goto_star = None
             
             # Enable GOTO button if in SharpCap mode
             if self.sharpcap_available and hasattr(self, 'goto_button'):
@@ -2466,11 +2830,13 @@ class SSPDataAcquisitionWindow(Form):
         self._set_goto_buttons_enabled(False)
         try:
             # Perform the slew (shared with the two-stage GOTO button)
-            self._slew_to_star(star, star_type)
+            if self._slew_to_star(star, star_type):
+                # Anchor later SKY/OFFSET steps on this star (see _step_goto)
+                self._last_goto_star = star
         finally:
             self._set_goto_buttons_enabled(True)
     
-    def _slew_to_star(self, star, star_type):
+    def _slew_to_star(self, star, star_type, headless=False, plate_solve=None):
         """Slew the telescope to a star.
         
         Uses SharpCap mount control when a mount is connected, otherwise falls back
@@ -2479,6 +2845,12 @@ class SSPDataAcquisitionWindow(Form):
         Args:
             star: StarData object with the target coordinates
             star_type: Human-readable label for status messages (e.g. "Comparison")
+            headless: When True (sequence engine), suppress the modal manual-GOTO
+                      dialog and just report the copied coordinates (NFR-3)
+            plate_solve: Per-step override of the "Plate Solve and Sync" option.
+                      None (default) = use the global checkbox; 0/False = skip the
+                      solve for this slew; 1/True = force it on. Lets a sequence
+                      slew to an offset/sky position without a slow plate solve.
         
         Returns:
             True if the slew (or manual fallback) was performed, else False
@@ -2535,7 +2907,7 @@ class SSPDataAcquisitionWindow(Form):
                 # Added for memory test - bracket the solve with checkpoints so
                 # its blocking window is measurable in the memory log.
                 self._log_memory_point("Before SolveAndSync")
-                self._solve_and_sync_mount(mount, star_type, star)
+                self._solve_and_sync_mount(mount, star_type, star, plate_solve)
                 self._log_memory_point("After SolveAndSync", force_gc=True)
                 
                 print("GOTO completed: RA %.4fh, Dec %.4f°" % (ra_hours, dec_degrees))
@@ -2556,7 +2928,14 @@ class SSPDataAcquisitionWindow(Form):
                 
                 # Copy coordinates to clipboard
                 Clipboard.SetText("%.6f, %.6f" % (ra_hours, dec_degrees))
-                
+
+                if headless:
+                    # Sequence run: no modal dialog; the coordinates are on the
+                    # clipboard and the step is treated as skipped (NFR-3)
+                    self._update_status("No mount: %s coordinates copied to clipboard"
+                                        % star.name)
+                    return False
+
                 MessageBox.Show(manual_msg, "Manual GOTO Required",
                               MessageBoxButtons.OK, MessageBoxIcon.Information)
                 
@@ -2572,7 +2951,7 @@ class SSPDataAcquisitionWindow(Form):
             self._update_status("GOTO failed: " + str(e))
             return False
     
-    def _solve_and_sync_mount(self, mount, star_type, star):
+    def _solve_and_sync_mount(self, mount, star_type, star, plate_solve=None):
         """Plate solve + sync the mount after a GOTO when the option is enabled.
         
         Mirrors the occultation-manager behaviour: skipped silently when the
@@ -2584,9 +2963,17 @@ class SSPDataAcquisitionWindow(Form):
             mount: SharpCap mount object (SharpCap.Mounts.SelectedMount)
             star_type: Human-readable label for status messages (e.g. "Variable")
             star: StarData object that was slewed to (used for status text)
+            plate_solve: Per-step override - None uses the global checkbox,
+                         otherwise 0/False skips the solve and 1/True forces it.
         """
-        # Only run when the user has ticked the checkbox (persisted config)
-        if self.config.get('plate_solve_sync', 0) != 1:
+        # Decide whether to solve: a per-step override wins over the global
+        # "Plate Solve and Sync" checkbox (persisted config). This lets a
+        # sequence slew to an offset/sky position without a slow plate solve.
+        if plate_solve is None:
+            enabled = (self.config.get('plate_solve_sync', 0) == 1)
+        else:
+            enabled = bool(plate_solve)
+        if not enabled:
             return
         
         # Some mount drivers/versions do not expose SolveAndSync at all
@@ -2782,6 +3169,8 @@ class SSPDataAcquisitionWindow(Form):
         
         try:
             if self._slew_to_star(star, star_type):
+                # Anchor later SKY/OFFSET steps on this star (see _step_goto)
+                self._last_goto_star = star
                 # Toggle stage and label: Comp -> Var -> Comp
                 if self.auto_goto_stage == 'comp':
                     self.auto_goto_stage = 'var'
@@ -2794,6 +3183,837 @@ class SSPDataAcquisitionWindow(Form):
                     self.goto_stage_button.Text = new_text
         finally:
             self._set_goto_buttons_enabled(True)
+
+    # --- Sequence engine (Phase 2) -----------------------------------------
+
+    def _sequence_target_issues(self, seq):
+        """Classify a sequence's TARGET steps against the loaded catalog.
+
+        Returns (status, missing) where status is:
+            'ok'      - every TARGET object resolved (missing = [])
+            'missing' - some (or, with no catalog loaded, all) TARGET objects
+                        could not be resolved (missing = [(index, identifier)])
+        """
+        try:
+            missing = ssp_sequence.missing_catalog_targets(seq, self.catalog)
+        except Exception as e:
+            print("Sequence target check failed: %s" % e)
+            missing = None
+        if missing is None:
+            # No catalog loaded: every TARGET step is unverifiable, so report
+            # them all as missing so the caller still warns.
+            try:
+                targets = [(idx, ident) for idx, ident, _t
+                           in ssp_sequence.find_target_steps(seq)]
+            except Exception:
+                targets = []
+            if not targets:
+                return ('ok', [])
+            return ('missing', targets)
+        if missing:
+            return ('missing', missing)
+        return ('ok', [])
+
+    def _warn_missing_targets(self, seq, context="loaded"):
+        """Non-blocking warning when a loaded sequence references unknown targets."""
+        status, missing = self._sequence_target_issues(seq)
+        if status != 'missing':
+            return
+        listing = "\n".join("%d. %s" % (idx, ident) for idx, ident in missing)
+        MessageBox.Show(
+            "The %s sequence references %d TARGET object(s) that are not in "
+            "the loaded star catalog:\n\n%s\n\nThey will be skipped at run "
+            "time unless the catalog is updated."
+            % (context, len(missing), listing),
+            "Unknown Targets", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+    def _preflight_sequence_targets(self, seq):
+        """Check TARGET objects before a run; give the user 10 s to cancel.
+
+        Returns True to proceed (all objects present, or the countdown finished)
+        and False if the user cancelled. Nothing runs during the countdown.
+        """
+        status, missing = self._sequence_target_issues(seq)
+        if status != 'missing':
+            return True
+        listing = "\n".join("%d. %s" % (idx, ident) for idx, ident in missing)
+        try:
+            dialog = ssp_dialogs.CountdownWarningDialog(
+                "Some TARGET objects are not in the loaded star catalog and will "
+                "be skipped. The sequence will start automatically.",
+                title="Sequence Warning", seconds=10, details=listing,
+                night_mode=self.night_mode)
+            result = dialog.ShowDialog(self)
+        except Exception as e:
+            print("Countdown warning failed: %s" % e)
+            return True
+        return result == DialogResult.OK
+
+    def _on_run_sequence(self, sender, event):
+        """Run the loaded sequence (opening the editor if none is loaded)."""
+        seq = self.sequence
+        if seq is None:
+            self._on_edit_sequence(sender, event)
+            return
+        if not self.comm.is_connected:
+            self._update_status("Error: connect to the SSP before running a sequence")
+            return
+        if self.current_target is None:
+            self._update_status("Note: no target selected - GOTO steps will be skipped")
+        # Validate TARGET objects; if any are missing, announce the run and give
+        # the user 10 s to cancel (nothing runs during the countdown).
+        if not self._preflight_sequence_targets(seq):
+            self._update_status("Sequence run cancelled")
+            return
+        # Apply the configured default run length if the sequence has none
+        if not seq.max_minutes and not seq.max_observations and not seq.repeat:
+            minutes = self.config.get('sequence_max_minutes', 60)
+            if minutes:
+                seq.max_minutes = float(minutes)
+        self._remember_sequence(seq)
+        self.run_sequence(seq)
+
+    def _on_load_sequence(self, sender, event):
+        """Pick a saved sequence (or a built-in template) and load it."""
+        directory = self._sequences_dir()
+        saved = []
+        if directory:
+            try:
+                saved = ssp_sequence.list_names(directory)
+            except Exception:
+                saved = []
+        try:
+            templates = list(ssp_sequence.build_templates().keys())
+        except Exception:
+            templates = []
+        try:
+            dialog = ssp_dialogs.SequencePickerDialog(
+                saved, templates, night_mode=self.night_mode)
+        except Exception as e:
+            MessageBox.Show("Could not open the sequence picker:\n" + str(e),
+                            "Load Sequence", MessageBoxButtons.OK,
+                            MessageBoxIcon.Error)
+            return
+        if dialog.ShowDialog(self) != DialogResult.OK:
+            return
+        if dialog.selected_name:
+            self._load_sequence_by_name(dialog.selected_name)
+
+    def _load_sequence_by_name(self, name):
+        """Load a saved sequence (else a built-in template) into self.sequence."""
+        seq = None
+        directory = self._sequences_dir()
+        if directory:
+            try:
+                seq = ssp_sequence.load_named(directory, name)
+            except Exception:
+                seq = None
+        if seq is None:
+            try:
+                seq = ssp_sequence.build_templates().get(name)
+            except Exception:
+                seq = None
+        if seq is None:
+            MessageBox.Show("Could not load sequence '%s'." % name,
+                            "Load Sequence", MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning)
+            return
+        self.sequence = seq
+        try:
+            self.config.set('last_sequence_name', seq.name)
+            self.config.save()
+        except Exception:
+            pass
+        self._update_status("Loaded sequence '%s' (%d steps)"
+                            % (seq.name, seq.get_count()))
+        self._warn_missing_targets(seq, context="loaded")
+
+    def _on_edit_sequence(self, sender, event):
+        """Open the sequence builder dialog; run the sequence if requested."""
+        try:
+            dialog = ssp_dialogs.SequenceDialog(
+                sequence=self.sequence, sequences_dir=self._sequences_dir(),
+                night_mode=self.night_mode, catalog=self.catalog)
+            dialog.ShowDialog(self)
+            self.sequence = dialog.sequence
+            if dialog.run_requested:
+                self._remember_sequence(self.sequence)
+                if self._preflight_sequence_targets(self.sequence):
+                    self.run_sequence(self.sequence)
+                else:
+                    self._update_status("Sequence run cancelled")
+        except Exception as e:
+            import traceback
+            print("Sequence editor error: %s" % e)
+            print(traceback.format_exc())
+            MessageBox.Show("Could not open the sequence editor:\n" + str(e),
+                            "Sequence Editor", MessageBoxButtons.OK,
+                            MessageBoxIcon.Error)
+
+    def _remember_sequence(self, seq):
+        """Persist the last sequence name + run-length defaults (FR-9)."""
+        try:
+            self.config.set('last_sequence_name', seq.name)
+            self.config.set('sequence_max_minutes',
+                            int(seq.max_minutes) if seq.max_minutes else 0)
+            self.config.set('sequence_max_observations',
+                            int(seq.max_observations) if seq.max_observations else 0)
+            self.config.set('sequence_repeat',
+                            int(seq.repeat) if seq.repeat else 0)
+            self.config.save()
+        except Exception:
+            pass
+
+    def _sequences_dir(self):
+        """Return (creating if needed) the sequences dir under the config dir."""
+        base = None
+        try:
+            base = self.config.config_dir
+        except Exception:
+            base = None
+        if not base:
+            try:
+                base = System.IO.Path.Combine(
+                    System.Environment.GetFolderPath(
+                        System.Environment.SpecialFolder.MyDocuments),
+                    'SharpCap', 'SSP')
+            except Exception:
+                base = None
+        if not base:
+            return None
+        return ssp_sequence.sequences_dir(base)
+
+    def _on_stop_sequence(self, sender, event):
+        """Request the running sequence to stop after the current step."""
+        if self._sequence_running:
+            self._sequence_abort = True
+            self._update_status("Stop requested - finishing current step...")
+        else:
+            self._update_status("No sequence is running")
+
+    def _update_pause_controls(self):
+        """Reflect the paused state on the PAUSE/RESUME button and menu item."""
+        text = "RESUME" if self._sequence_paused else "PAUSE"
+        try:
+            if hasattr(self, 'pause_seq_button'):
+                self.pause_seq_button.Text = text
+        except Exception:
+            pass
+        try:
+            if hasattr(self, 'pause_seq_item'):
+                self.pause_seq_item.Text = ("Resume Sequence"
+                                            if self._sequence_paused
+                                            else "Pause Sequence")
+        except Exception:
+            pass
+
+    def _on_pause_sequence(self, sender, event):
+        """Toggle Pause/Resume for the running sequence.
+
+        Pause completes the current step first, then holds between steps. While
+        paused the manual controls are unlocked so SharpCap and the SSP
+        interface stay usable (GOTO, filter, integration, START, ...). STOP ends
+        the run. This method only flips the flag; the hold itself happens in
+        _sequence_wait_if_paused, which is checked between steps.
+        """
+        if not self._sequence_running:
+            self._update_status("No sequence is running")
+            return
+        self._sequence_paused = not self._sequence_paused
+        self._update_pause_controls()
+        if self._sequence_paused:
+            self._update_status("Pause requested - will hold after the current step")
+        else:
+            self._update_status("Resume requested")
+
+    def _sequence_wait_if_paused(self):
+        """Hold between steps while paused; return False if the run should end.
+
+        The previous step has already completed when this is reached. The UI
+        keeps pumping (via ssp_comm.pump_sleep, which calls the host message
+        pump) so SharpCap and the SSP controls remain responsive; the manual
+        GOTO/START buttons are unlocked for the duration and re-locked on
+        resume.
+        """
+        if not self._sequence_paused:
+            return True
+        # Now actually paused: unlock the manual controls (START/GOTO/...).
+        self._set_sequence_controls_running(self._sequence_running)
+        self._update_status("Sequence PAUSED - press RESUME to continue, STOP to end")
+        while self._sequence_paused:
+            if self._closing or self._sequence_abort:
+                return False
+            try:
+                ssp_comm.pump_sleep(0.1)
+            except Exception:
+                pass
+        if self._closing or self._sequence_abort:
+            return False
+        # Resumed: re-lock the manual controls and carry on.
+        self._set_sequence_controls_running(self._sequence_running)
+        self._update_status("Sequence resumed")
+        return True
+
+    def _on_load_template(self, template_name):
+        """Load one of the built-in templates into self.sequence."""
+        seq = ssp_sequence.build_templates().get(template_name)
+        if seq is None:
+            return
+        self.sequence = seq
+        self.config.set('last_sequence_name', seq.name)
+        self.config.save()
+        self._update_status("Loaded template '%s' (%d steps)"
+                            % (seq.name, seq.get_count()))
+        self._warn_missing_targets(seq, context="template '%s'" % seq.name)
+
+    def _on_export_sequence(self, sender, event):
+        """Export the loaded sequence to a .ssp-style text file."""
+        if self.sequence is None:
+            self._update_status("No sequence to export")
+            return
+        dialog = SaveFileDialog()
+        dialog.Filter = "SSP sequence files (*.ssp)|*.ssp|All files (*.*)|*.*"
+        dialog.DefaultExt = "ssp"
+        dialog.Title = "Export Sequence"
+        if dialog.ShowDialog(self) != DialogResult.OK:
+            return
+        try:
+            ssp_sequence.save_ssp_text(self.sequence, dialog.FileName)
+            self._update_status("Exported sequence to " + dialog.FileName)
+        except Exception as e:
+            MessageBox.Show("Could not export sequence:\n" + str(e),
+                            "Export Sequence", MessageBoxButtons.OK,
+                            MessageBoxIcon.Error)
+
+    def run_sequence(self, sequence):
+        """Execute a PEPSequence on the UI thread, pumping between steps.
+
+        Runs full passes over the step list until a run-length limit
+        (max_minutes / max_observations), the optional pass cap (repeat), an
+        abort, or a disconnect stops it (FR-2, FR-8, FR-11).
+        """
+        if self._sequence_running:
+            return
+        if not self.comm.is_connected:
+            self._update_status("Error: connect to the SSP before running a sequence")
+            return
+        if self.current_target is None:
+            self._update_status("Note: no target selected - GOTO steps will be skipped")
+
+        self._sequence_running = True
+        self._sequence_abort = False
+        self._sequence_paused = False
+        self._sequence_obs_count = 0
+        self._sequence = sequence
+        self._sequence_start = DateTime.UtcNow
+        self._sequence_step_index = 0
+        self._sequence_steps_total = sequence.get_count()
+        self._update_pause_controls()
+        self._set_sequence_controls_running(True)
+        try:
+            self._update_status("Sequence '%s' started" % sequence.name)
+            print("Sequence '%s' started (%d steps)"
+                  % (sequence.name, self._sequence_steps_total))
+            passes = 0
+            repeat = sequence.repeat
+            if not repeat and not sequence.max_minutes and \
+                    not sequence.max_observations:
+                self._update_status("Sequence has no run-length limit; running one pass")
+                repeat = 1
+            while not self._sequence_should_stop(sequence):
+                self._run_step_list(sequence.steps, sequence)
+                passes += 1
+                if repeat and passes >= max(1, int(repeat)):
+                    break
+        finally:
+            self._sequence_running = False
+            self._sequence_paused = False
+            self._sequence = None
+            self._set_sequence_controls_running(False)
+            self._update_pause_controls()
+            self._update_status("Sequence finished - %d observations"
+                                % self._sequence_obs_count)
+            # Clear the step shown next to the "Status:" label
+            self._set_step_label(None)
+            print("Sequence finished - %d observations" % self._sequence_obs_count)
+
+    def _sequence_should_stop(self, sequence):
+        """FR-2 / FR-8 / FR-11: minute/observation limit, abort, or comm loss."""
+        if self._closing or self._sequence_abort:
+            return True
+        if not self.comm.is_connected:
+            self._update_status("Sequence aborted: SSP disconnected")
+            return True
+        if sequence.max_observations and \
+                self._sequence_obs_count >= int(sequence.max_observations):
+            return True
+        if sequence.max_minutes and self._sequence_start is not None:
+            elapsed_min = (DateTime.UtcNow - self._sequence_start).TotalMinutes
+            if elapsed_min >= float(sequence.max_minutes):
+                return True
+        return False
+
+    def _run_step_list(self, steps, sequence):
+        """Dispatch each step; REPEAT recurses with its own stop check."""
+        i = 0
+        n = len(steps)
+        while i < n:
+            if self._sequence_should_stop(sequence):
+                return
+            # Hold between steps while paused (the current step has completed).
+            if not self._sequence_wait_if_paused():
+                return
+            step = steps[i]
+            self._sequence_step_index = i + 1
+            self._update_step_status(sequence, step)
+            kind = step.kind
+            try:
+                if kind == "GOTO":
+                    self._step_goto(step)
+                elif kind == "TARGET":
+                    self._step_target(step)
+                elif kind == "MEASURE":
+                    self._step_measure(step)
+                elif kind == "SKY":
+                    self._step_sky(step)
+                elif kind == "FILTER":
+                    self._step_filter(step)
+                elif kind == "WAIT":
+                    self._step_wait(step)
+                elif kind == "WAIT_UNTIL":
+                    self._step_wait_until(step)
+                elif kind == "ABORT_IF":
+                    if self._step_abort_if(step):
+                        self._sequence_abort = True
+                        return
+                elif kind == "REPEAT":
+                    end = self._find_matching_end(steps, i)
+                    count = int(step.params.get('count', 1) or 1)
+                    body = steps[i + 1:end]
+                    for _ in range(max(1, count)):
+                        if self._sequence_should_stop(sequence):
+                            return
+                        self._run_step_list(body, sequence)
+                    i = end
+                # END is consumed by REPEAT handling; a stray END is ignored
+            except Exception as exc:
+                # One failed step must not abort the whole run (FR-11)
+                import traceback
+                print("Sequence step error (%s): %s" % (kind, exc))
+                print(traceback.format_exc())
+                self._update_status("Step error (%s): %s" % (kind, exc))
+            i += 1
+
+    def _find_matching_end(self, steps, start_index):
+        """Return the index of the END matching the REPEAT at start_index."""
+        depth = 0
+        for j in range(start_index + 1, len(steps)):
+            kind = steps[j].kind
+            if kind == "REPEAT":
+                depth += 1
+            elif kind == "END":
+                if depth == 0:
+                    return j
+                depth -= 1
+        self._update_status("Warning: REPEAT without matching END")
+        return len(steps)
+
+    def _step_goto(self, step):
+        """Slew to a target star or offset position (headless - no modal)."""
+        star, label = self._resolve_step_star(step)
+        if star is None:
+            self._update_status("GOTO skipped: %s" % label)
+            return
+        ref = str(step.params.get('star_ref', 'V')).upper()
+        if ref in ('V', 'C', 'K'):
+            # Sync the Object/Catalog dropdowns (base items left untouched)
+            self._select_object_display(self._star_display_name(ref))
+        if not self.sharpcap_available:
+            self._update_status("GOTO skipped (standalone): %s" % label)
+            return
+        # Honour an optional per-step 'plate_solve=0/1' override
+        ok = self._slew_to_star(star, label, headless=True,
+                                plate_solve=step.params.get('plate_solve'))
+        # Remember the star this GOTO anchored on so a later SKY/OFFSET step
+        # measures relative to it instead of always the variable star. Only a
+        # real star reference (V/C/K or ra/dec) counts - SKY/OFFSET steps are
+        # positions, not stars, and must not move the anchor.
+        if ok:
+            base = self._step_base_star(step)
+            if base is not None:
+                self._last_goto_star = base
+
+    def _step_base_star(self, step):
+        """Return the un-offset star a GOTO step names, or None.
+
+        Real references (V/C/K or explicit ra/dec) return the catalog/pseudo
+        star they name; SKY/OFFSET and unknown references return None because
+        they are positions, not stars, so they never become the 'last GOTO'
+        anchor used by SKY/OFFSET offsets.
+        """
+        p = step.params
+        if 'ra' in p and 'dec' in p:
+            return self._make_star_from_radec(p['ra'], p['dec'])
+        if not self.current_target:
+            return None
+        ref = str(p.get('star_ref', 'V')).upper()
+        if ref == 'V':
+            return self.current_target.variable
+        if ref == 'C':
+            return self.current_target.comparison
+        if ref == 'K':
+            return self.current_target.check
+        return None
+
+    def _step_target(self, step):
+        """Load a catalog object (name or AUID) as the current target.
+
+        Silently skips (no exception, no abort) when the object is not in the
+        loaded catalog, matching the 'missing star' behaviour of GOTO V/C/K.
+        Once applied, the following GOTO V/C/K steps, the MEASURE/SKY defaults
+        and ABORT_IF all use the new target.
+        """
+        p = step.params
+        ident = str(p.get('object') or '').strip()
+        if not ident:
+            self._update_status("TARGET skipped: no object given")
+            return
+        target = ssp_sequence.resolve_catalog_target(
+            self.catalog, ident, p.get('id_type'))
+        if target is None:
+            self._update_status("TARGET skipped: '%s' not in catalog" % ident)
+            return
+        self._apply_target(target)
+
+    def _step_measure(self, step):
+        """One PEP measurement; missing params inherit the current UI values."""
+        p = step.params
+        ok, _line = self.take_reading(
+            p.get('object', self.object_combo.Text),
+            p.get('catalog', self.catalog_combo.Text),
+            p.get('filter', self.filter_combo.Text),
+            p.get('gain', self.gain_combo.Text),
+            float(p.get('integ', self.integ_combo.Text)),
+            int(p.get('interval', self.interval_combo.Text)),
+            self.mode_combo.Text, headless=True)
+        if ok:
+            self._sequence_obs_count += 1
+        else:
+            self._update_status("Measurement step failed; continuing")
+
+    def _step_sky(self, step):
+        """A sky reading (SKY/SKYNEXT/SKYLAST), optionally after an offset slew."""
+        p = step.params
+        label = str(p.get('label', 'SKYLAST'))
+        coord = dict((k, p[k]) for k in ('ra', 'dec', 'd_ra_h', 'd_dec_deg')
+                     if k in p)
+        if coord:
+            # Carry the per-step plate-solve override through to the offset slew
+            if 'plate_solve' in p:
+                coord['plate_solve'] = p['plate_solve']
+            self._step_goto(ssp_sequence.SequenceStep('GOTO', star_ref='SKY', **coord))
+        ok, _line = self.take_reading(
+            label, " ",
+            p.get('filter', self.filter_combo.Text),
+            p.get('gain', self.gain_combo.Text),
+            float(p.get('integ', self.integ_combo.Text)),
+            int(p.get('interval', self.interval_combo.Text)),
+            self.mode_combo.Text, headless=True)
+        if ok:
+            self._sequence_obs_count += 1
+
+    def _step_filter(self, step):
+        """Change the filter (combo + bar move in auto mode)."""
+        name = step.params.get('filter')
+        if name:
+            self._select_filter_by_name(name)
+
+    def _step_wait(self, step):
+        """Pause (pumping the UI so the camera frame queue drains)."""
+        ssp_comm.pump_sleep(float(step.params.get('seconds', 1) or 0))
+
+    def _step_wait_until(self, step):
+        """Wait until an absolute UTC date/time.
+
+        If the target is <= 30 minutes past, proceed immediately with a warning;
+        if more than 30 minutes past, stop the run with a warning.
+        """
+        target = self._parse_utc_datetime(step.params.get('utc_datetime'))
+        if target is None:
+            self._update_status("WAIT_UNTIL: invalid UTC datetime; skipping step")
+            return
+        while True:
+            if self._sequence is not None and \
+                    self._sequence_should_stop(self._sequence):
+                return
+            remaining = (target - DateTime.UtcNow).TotalSeconds
+            if remaining <= 0:
+                late_min = (-remaining) / 60.0
+                if late_min <= 30.0:
+                    self._update_status("WAIT_UNTIL: %.1f min late; proceeding"
+                                        % late_min)
+                    return
+                self._update_status("WAIT_UNTIL: >30 min late; stopping run")
+                self._sequence_abort = True
+                return
+            ssp_comm.pump_sleep(min(remaining, 5.0))
+
+    def _parse_utc_datetime(self, text):
+        """Parse 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DDTHH:MM:SSZ' as UTC.
+
+        Returns a UTC System.DateTime, or None if the string is missing or
+        malformed.
+        """
+        if not text:
+            return None
+        try:
+            s = str(text).strip().replace('T', ' ').rstrip('Z').strip()
+            date_part, time_part = s.split(' ')
+            y, mo, d = [int(x) for x in date_part.split('-')]
+            hms = time_part.split(':')
+            h = int(hms[0])
+            mi = int(hms[1])
+            sec = int(hms[2]) if len(hms) > 2 else 0
+            return DateTime(y, mo, d, h, mi, sec, System.DateTimeKind.Utc)
+        except Exception:
+            return None
+
+    def _step_abort_if(self, step):
+        """Return True if the run should stop (below horizon / over airmass)."""
+        if not (self.current_target and self.current_target.variable):
+            return False
+        alt_below = step.params.get('alt_below')
+        airmass_above = step.params.get('airmass_above')
+        if alt_below is None and airmass_above is None:
+            return False
+        has_loc, alt, airmass = self._current_alt_airmass(self.current_target.variable)
+        if not has_loc:
+            self._update_status("ABORT_IF skipped: observer location not set")
+            return False
+        if alt is None:                       # below horizon
+            self._update_status("ABORT_IF: target below horizon")
+            return True
+        if alt_below is not None and alt < float(alt_below):
+            self._update_status("ABORT_IF: target below altitude %s" % alt_below)
+            return True
+        if (airmass_above is not None and airmass is not None and
+                airmass > float(airmass_above)):
+            self._update_status("ABORT_IF: airmass above %s" % airmass_above)
+            return True
+        return False
+
+    def _resolve_step_star(self, step):
+        """Return (StarData, label) for a GOTO/SKY step, or (None, reason).
+
+        A star reference (V/C/K) or absolute RA/Dec may be combined with an
+        RA/Dec offset (``d_ra_h`` / ``d_dec_deg``), so ``GOTO, V, 0.0, 0.25``
+        slews to the variable star shifted by the offset. ``GOTO, OFFSET`` (or
+        ``SKY``) with no explicit star offsets from the star the mount last
+        slewed to (the last GOTO target), falling back to the variable star
+        when nothing has been slewed to yet.
+        """
+        p = step.params
+        ref = str(p.get('star_ref', 'V')).upper()
+        d_ra_h = float(p.get('d_ra_h', 0.0))
+        d_dec_deg = float(p.get('d_dec_deg', 0.0))
+        has_offset = ('d_ra_h' in p) or ('d_dec_deg' in p)
+
+        # Resolve the base star / coordinates
+        if 'ra' in p and 'dec' in p:
+            base = self._make_star_from_radec(p['ra'], p['dec'])
+            label = "RA/Dec"
+        elif ref == 'V':
+            base = self.current_target.variable if self.current_target else None
+            label = "Variable"
+        elif ref == 'C':
+            base = self.current_target.comparison if self.current_target else None
+            label = "Comparison"
+        elif ref == 'K':
+            base = self.current_target.check if self.current_target else None
+            label = "Check"
+        elif ref in ('SKY', 'OFFSET'):
+            # Anchor the offset on the star the mount last slewed to (the last
+            # GOTO target), so a sky reading is taken relative to the actual
+            # star being measured rather than always the variable star. Falls
+            # back to the variable star before any star GOTO has happened.
+            anchor = self._last_goto_star
+            if anchor is None and self.current_target:
+                anchor = self.current_target.variable
+            base = anchor
+            label = "Sky offset"
+        else:
+            return (None, "unknown star_ref %r" % ref)
+
+        if base is None:
+            if ref == 'V':
+                return (None, "no target selected")
+            if ref == 'C':
+                return (None, "no comparison star")
+            if ref == 'K':
+                return (None, "no check star")
+            return (None, "no target for offset")
+
+        # Apply an optional RA/Dec offset on top of the base star
+        if has_offset:
+            shifted = self._offset_star(base, d_ra_h, d_dec_deg)
+            if shifted is not None:
+                base = shifted
+                if label in ('Variable', 'Comparison', 'Check'):
+                    label = label + " + offset"
+        return (base, label)
+
+    def _make_offset_star(self, d_ra_h, d_dec_deg, name="SKY-OFF"):
+        """Pseudo StarData offset from the current target's variable star.
+
+        Small offsets only: the delta is applied directly to RA hours and Dec
+        degrees (precession/refraction ignored) - adequate for a sky patch a few
+        tenths of a degree to a few degrees from the target. Returns None if no
+        target is selected.
+        """
+        if not (self.current_target and self.current_target.variable):
+            return None
+        return self._offset_star(self.current_target.variable, d_ra_h, d_dec_deg,
+                                 name)
+
+    def _offset_star(self, base, d_ra_h, d_dec_deg, name=None):
+        """Pseudo StarData offset from `base` by dRA hours / dDec degrees.
+
+        Small offsets only: the delta is applied directly to RA hours and Dec
+        degrees (precession/refraction ignored). Returns None if `base` is None.
+        """
+        if base is None:
+            return None
+        ra_h = (base.ra_hours + base.ra_minutes / 60.0 +
+                base.ra_seconds / 3600.0 + d_ra_h) % 24.0
+        dec = base.dec_degrees_decimal + d_dec_deg
+        rh = int(ra_h)
+        rm = int((ra_h - rh) * 60.0)
+        rs = (((ra_h - rh) * 60.0) - rm) * 60.0
+        sign = 1 if dec >= 0 else -1
+        da = abs(dec)
+        dd = int(da) * sign
+        dm = int((da - abs(dd)) * 60.0)
+        ds = (((da - abs(dd)) * 60.0) - dm) * 60.0
+        return ssp_catalog.StarData(name=(name or getattr(base, 'name', '') or
+                                          "SKY-OFF"),
+                                    ra_hours=rh, ra_minutes=rm,
+                                    ra_seconds=rs, dec_degrees=dd,
+                                    dec_minutes=dm, dec_seconds=ds)
+
+    def _make_star_from_radec(self, ra, dec, name="SKY-ABS"):
+        """Pseudo StarData from explicit RA (hours) and Dec (degrees)."""
+        ra = float(ra) % 24.0
+        dec = float(dec)
+        rh = int(ra)
+        rm = int((ra - rh) * 60.0)
+        rs = (((ra - rh) * 60.0) - rm) * 60.0
+        sign = 1 if dec >= 0 else -1
+        da = abs(dec)
+        dd = int(da) * sign
+        dm = int((da - abs(dd)) * 60.0)
+        ds = (((da - abs(dd)) * 60.0) - dm) * 60.0
+        return ssp_catalog.StarData(name=name, ra_hours=rh, ra_minutes=rm,
+                                    ra_seconds=rs, dec_degrees=dd,
+                                    dec_minutes=dm, dec_seconds=ds)
+
+    def _current_alt_airmass(self, star):
+        """Return (has_location, alt, airmass) via ssp_extinction.AirmassCalculator.
+
+        has_location is False when the observer location is unset (0,0); when it
+        is set, alt/airmass are None if the target is below the horizon.
+        """
+        try:
+            lat = self.config.get('observer_latitude', 0.0)
+            lon = self.config.get('observer_longitude', 0.0)
+            if not lat and not lon:
+                return (False, None, None)
+            import ssp_extinction
+            from datetime import datetime, timezone
+            calc = ssp_extinction.AirmassCalculator(lat, lon)
+            now = datetime.now(timezone.utc)
+            ra_deg = (star.ra_hours + star.ra_minutes / 60.0 +
+                      star.ra_seconds / 3600.0) * 15.0
+            dec_deg = star.dec_degrees_decimal
+            alt, _azimuth = calc.calculate_altaz(ra_deg, dec_deg, now)
+            airmass = calc.calculate_airmass(ra_deg, dec_deg, now)
+            return (True, alt, airmass)
+        except Exception as exc:
+            print("ABORT_IF alt/airmass error: %s" % exc)
+            return (False, None, None)
+
+    def _select_filter_by_name(self, filter_name):
+        """Set the filter combo (suppressing its event) and move the bar in auto."""
+        if not filter_name:
+            return
+        self.updating_filter_combo = True
+        try:
+            for i in range(self.filter_combo.Items.Count):
+                if str(self.filter_combo.Items[i]) == str(filter_name):
+                    self.filter_combo.SelectedIndex = i
+                    break
+        finally:
+            self.updating_filter_combo = False
+        auto_manual = self.config.get('auto_manual', 'M')
+        if auto_manual == 'A' and str(filter_name).lower() != "home":
+            position = self._filter_position_for_name(filter_name)
+            if position is not None and 1 <= position <= 6 and self.comm.is_connected:
+                ok, _retry, msg = self.comm.select_filter(position)
+                if ok:
+                    self._update_status("Filter %s is in position" % filter_name)
+                else:
+                    self._update_status("Warning: filter not confirmed - " + msg)
+
+    def _update_step_status(self, sequence, step):
+        """Short progress line in the status box and next to the Status label."""
+        try:
+            total_min = 0.0
+            if self._sequence_start is not None:
+                total_min = (DateTime.UtcNow - self._sequence_start).TotalMinutes
+            obs = self._sequence_obs_count
+            if sequence.max_observations:
+                obs_str = "obs %d/%d" % (obs, int(sequence.max_observations))
+            else:
+                obs_str = "obs %d" % obs
+            self._update_status("Seq '%s' step %d/%d - %s - %.1f min"
+                                % (sequence.name, self._sequence_step_index,
+                                   self._sequence_steps_total, obs_str, total_min))
+            # Mirror the current step next to the "Status:" label so it stays
+            # visible while the status box keeps scrolling with messages.
+            self._set_step_label("%d/%d %s" % (self._sequence_step_index,
+                                               self._sequence_steps_total,
+                                               self._describe_step(step)))
+        except Exception:
+            pass
+
+    def _set_sequence_controls_running(self, running):
+        """Lock START/GOTO/RUN during a run; toggle STOP/PAUSE.
+
+        While paused the manual controls (START, GOTO) are re-enabled so the
+        operator can use the SSP interface without the run advancing; the combos
+        (filter/gain/integration/interval/mode) are never locked.
+        """
+        try:
+            manual = (not running) or self._sequence_paused
+            if hasattr(self, 'start_button'):
+                self.start_button.Enabled = manual
+            if hasattr(self, 'run_seq_button'):
+                self.run_seq_button.Enabled = not running
+            if hasattr(self, 'stop_seq_button'):
+                self.stop_seq_button.Enabled = running
+            if hasattr(self, 'pause_seq_button'):
+                self.pause_seq_button.Enabled = running
+            if hasattr(self, 'pause_seq_item'):
+                self.pause_seq_item.Enabled = running
+            if hasattr(self, 'goto_button'):
+                self.goto_button.Enabled = manual and bool(self.current_target)
+            if hasattr(self, 'goto_stage_button'):
+                has_comp = bool(self.current_target and
+                                self.current_target.comparison)
+                self.goto_stage_button.Enabled = manual and has_comp
+            if not running:
+                self._sequence_paused = False
+        except Exception:
+            pass
 
 
 class StarSelectionDialog(Form):

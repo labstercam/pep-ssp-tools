@@ -1,4 +1,4 @@
-# Create release ZIP for SharpCap-SSP v0.1.6
+# Create release ZIP for SharpCap-SSP v0.2.0
 
 $files = @(
     "Python\main.py",
@@ -8,6 +8,7 @@ $files = @(
     "Python\ssp_dialogs.py",
     "Python\ssp_catalog.py",
     "Python\ssp_extinction.py",
+    "Python\ssp_sequence.py",
     "Python\ssp_allsky.py",
     "Python\ssp_location_utils.py",
     "Python\night_mode.py",
@@ -23,8 +24,11 @@ $files = @(
     "Python\first_order_extinction_stars.csv",
     "Python\verify_optimization.py",
     "Python\test_memory_optimization.py",
+    "Python\test_sequence.py",
     "Python\ssp_quick_test.py",
     "Python\ssp_test_serial.py",
+    "Python\run_ipy_test.ps1",
+    "Python\TEST_README.md",
     "Python\System.IO.Ports.dll",
     "README.md",
     "QUICK_START.md",
@@ -32,10 +36,11 @@ $files = @(
     "OPTIMIZATION_SUMMARY.md",
     "BUG_FIXES.md",
     "MEMORY_ANALYSIS.md",
-    "DOCKING.md"
+    "DOCKING.md",
+    "SEQUENCER_DEVELOPMENT.md"
 )
 
-$zipPath = "SharpCap-SSP-v0.1.6.zip"
+$zipPath = "SharpCap-SSP-v0.2.0.zip"
 
 Write-Host "Creating $zipPath..." -ForegroundColor Green
 

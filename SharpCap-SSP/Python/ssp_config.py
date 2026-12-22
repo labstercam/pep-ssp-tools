@@ -6,7 +6,7 @@ Manages configuration settings for SharpCap-SSP.
 Supports both JSON (master) and dparms.txt (backward compatibility) formats.
 
 Author: pep-ssp-tools project
-Version: 0.1.6
+Version: 0.2.0
 """
 
 import clr
@@ -39,6 +39,7 @@ class SSPConfig:
         'observer_longitude': 0.0,  # Decimal degrees, positive East, -180 to +180
         'observer_elevation': 0.0,  # Meters above sea level
         'observer_city': '',        # City/town name (optional)
+        'last_conditions': '',      # Last entered conditions (autosave file header)
         'last_filter_index': 2,  # V filter (0-indexed)
         'last_gain_index': 0,
         'last_integ_index': 0,
@@ -47,7 +48,13 @@ class SSPConfig:
         'last_data_directory': '',
         'boot_delay': 5.0,  # Seconds to wait after opening COM port before sending SSSSSS
         'device_type': 'auto',  # 'auto', 'ssp3', 'ssp5a' - configurable device type
-        'detected_device_type': 'unknown'  # 'unknown', 'ssp3', 'ssp5a' - auto-detected
+        'detected_device_type': 'unknown',  # 'unknown', 'ssp3', 'ssp5a' - auto-detected
+        # --- Sequence automation (Phase 2) ---
+        'last_sequence_name': '',          # last used sequence
+        'sequence_max_minutes': 60,        # FR-2 default run length (minutes)
+        'sequence_max_observations': 0,    # 0 = unlimited (use minutes)
+        'sequence_repeat': 0,              # 0 = repeat until the length limit
+        'sequence_enable_run_button': 1    # show the RUN SEQ button
     }
     
     def __init__(self, config_dir=None):
