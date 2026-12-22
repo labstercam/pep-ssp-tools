@@ -156,6 +156,11 @@ class SSPDataAcquisitionWindow(Form):
         self._sequence_start = None
         self._sequence_step_index = 0
         self._sequence_steps_total = 0
+        # The star the mount was last GOTO'd to (a real Var/Comp/Check/RA-Dec
+        # star, never a sky/offset position). SKY/OFFSET steps anchor their
+        # offset on this star instead of always on the variable star. Reset
+        # whenever a new target is selected.
+        self._last_goto_star = None
         # Compulsory autosave state (one .raw + .tab file per target)
         self._autosave_key = None
         self._autosave_raw = None
@@ -569,7 +574,11 @@ class SSPDataAcquisitionWindow(Form):
         status_label.Text = "Status:"
         status_label.Location = Point(x, y)
         status_label.Size = Size(820, 25)
+        status_label.AutoEllipsis = True  # the running step text may be long
         self.Controls.Add(status_label)
+        # Kept as an attribute so the current sequence step can be shown next to
+        # it while a sequence runs (see _set_step_label / _update_step_status).
+        self.status_label = status_label
         self.status_text = TextBox()
         self.status_text.Location = Point(x, y + 20)
         self.status_text.Size = Size(820, 20)
@@ -715,6 +724,38 @@ class SSPDataAcquisitionWindow(Form):
         self.status_text.Text = "[" + timestamp + "] " + message
         self.status_text.Refresh()  # Force immediate UI update
         Application.DoEvents()  # Process pending UI events
+
+    def _describe_step(self, step):
+        """Return a short one-line description of a sequence step.
+
+        Uses the same rendering the editor's step list uses
+        (``ssp_sequence._step_to_text``), e.g. ``GOTO, C`` or
+        ``SKY, label=SKYLAST, offset=0.0,0.25``. Falls back to the step kind
+        if the renderer is unavailable.
+        """
+        try:
+            return ssp_sequence._step_to_text(step)
+        except Exception:
+            return str(getattr(step, 'kind', ''))
+
+    def _set_step_label(self, text=None):
+        """Show (or clear) the current sequence step next to the "Status:" label.
+
+        Args:
+            text: a short step description (see _describe_step); None/empty
+                  restores the bare "Status:" label.
+
+        Safe to call when no label control exists (e.g. the executor tests bind
+        the real methods onto a fake window): it becomes a no-op.
+        """
+        label = getattr(self, 'status_label', None)
+        if label is None:
+            return
+        try:
+            label.Text = "Status:" if not text else "Status: %s" % text
+            label.Refresh()  # Force immediate UI update
+        except Exception:
+            pass
     
     def _on_data_doubleclick_old_buggy(self, sender, event):
         """Original buggy version of handle double-click on data listbox to edit notes."""
@@ -2426,6 +2467,10 @@ class SSPDataAcquisitionWindow(Form):
 
         # Store the selected target for GOTO functionality
         self.current_target = target
+        # A new target invalidates the 'last GOTO' anchor (it belonged to the
+        # previous target's stars), so a SKY/OFFSET step falls back to the new
+        # variable star until the next star GOTO.
+        self._last_goto_star = None
 
         # Enable GOTO button if in SharpCap mode
         if self.sharpcap_available and hasattr(self, 'goto_button'):
@@ -2640,6 +2685,8 @@ class SSPDataAcquisitionWindow(Form):
             
             # Create pseudo target with only variable set
             self.current_target = TargetTriple(variable=pseudo_var, comparison=None, check=None)
+            # New target: clear the 'last GOTO' anchor (see _apply_target)
+            self._last_goto_star = None
             
             # Enable GOTO button if in SharpCap mode
             if self.sharpcap_available and hasattr(self, 'goto_button'):
@@ -2783,7 +2830,9 @@ class SSPDataAcquisitionWindow(Form):
         self._set_goto_buttons_enabled(False)
         try:
             # Perform the slew (shared with the two-stage GOTO button)
-            self._slew_to_star(star, star_type)
+            if self._slew_to_star(star, star_type):
+                # Anchor later SKY/OFFSET steps on this star (see _step_goto)
+                self._last_goto_star = star
         finally:
             self._set_goto_buttons_enabled(True)
     
@@ -3120,6 +3169,8 @@ class SSPDataAcquisitionWindow(Form):
         
         try:
             if self._slew_to_star(star, star_type):
+                # Anchor later SKY/OFFSET steps on this star (see _step_goto)
+                self._last_goto_star = star
                 # Toggle stage and label: Comp -> Var -> Comp
                 if self.auto_goto_stage == 'comp':
                     self.auto_goto_stage = 'var'
@@ -3482,6 +3533,8 @@ class SSPDataAcquisitionWindow(Form):
             self._update_pause_controls()
             self._update_status("Sequence finished - %d observations"
                                 % self._sequence_obs_count)
+            # Clear the step shown next to the "Status:" label
+            self._set_step_label(None)
             print("Sequence finished - %d observations" % self._sequence_obs_count)
 
     def _sequence_should_stop(self, sequence):
@@ -3579,8 +3632,38 @@ class SSPDataAcquisitionWindow(Form):
             self._update_status("GOTO skipped (standalone): %s" % label)
             return
         # Honour an optional per-step 'plate_solve=0/1' override
-        self._slew_to_star(star, label, headless=True,
-                           plate_solve=step.params.get('plate_solve'))
+        ok = self._slew_to_star(star, label, headless=True,
+                                plate_solve=step.params.get('plate_solve'))
+        # Remember the star this GOTO anchored on so a later SKY/OFFSET step
+        # measures relative to it instead of always the variable star. Only a
+        # real star reference (V/C/K or ra/dec) counts - SKY/OFFSET steps are
+        # positions, not stars, and must not move the anchor.
+        if ok:
+            base = self._step_base_star(step)
+            if base is not None:
+                self._last_goto_star = base
+
+    def _step_base_star(self, step):
+        """Return the un-offset star a GOTO step names, or None.
+
+        Real references (V/C/K or explicit ra/dec) return the catalog/pseudo
+        star they name; SKY/OFFSET and unknown references return None because
+        they are positions, not stars, so they never become the 'last GOTO'
+        anchor used by SKY/OFFSET offsets.
+        """
+        p = step.params
+        if 'ra' in p and 'dec' in p:
+            return self._make_star_from_radec(p['ra'], p['dec'])
+        if not self.current_target:
+            return None
+        ref = str(p.get('star_ref', 'V')).upper()
+        if ref == 'V':
+            return self.current_target.variable
+        if ref == 'C':
+            return self.current_target.comparison
+        if ref == 'K':
+            return self.current_target.check
+        return None
 
     def _step_target(self, step):
         """Load a catalog object (name or AUID) as the current target.
@@ -3724,8 +3807,10 @@ class SSPDataAcquisitionWindow(Form):
 
         A star reference (V/C/K) or absolute RA/Dec may be combined with an
         RA/Dec offset (``d_ra_h`` / ``d_dec_deg``), so ``GOTO, V, 0.0, 0.25``
-        slews to the variable star shifted by the offset, and ``GOTO, OFFSET``
-        (or ``SKY``) with no explicit star offsets from the variable star.
+        slews to the variable star shifted by the offset. ``GOTO, OFFSET`` (or
+        ``SKY``) with no explicit star offsets from the star the mount last
+        slewed to (the last GOTO target), falling back to the variable star
+        when nothing has been slewed to yet.
         """
         p = step.params
         ref = str(p.get('star_ref', 'V')).upper()
@@ -3747,7 +3832,14 @@ class SSPDataAcquisitionWindow(Form):
             base = self.current_target.check if self.current_target else None
             label = "Check"
         elif ref in ('SKY', 'OFFSET'):
-            base = self.current_target.variable if self.current_target else None
+            # Anchor the offset on the star the mount last slewed to (the last
+            # GOTO target), so a sky reading is taken relative to the actual
+            # star being measured rather than always the variable star. Falls
+            # back to the variable star before any star GOTO has happened.
+            anchor = self._last_goto_star
+            if anchor is None and self.current_target:
+                anchor = self.current_target.variable
+            base = anchor
             label = "Sky offset"
         else:
             return (None, "unknown star_ref %r" % ref)
@@ -3872,7 +3964,7 @@ class SSPDataAcquisitionWindow(Form):
                     self._update_status("Warning: filter not confirmed - " + msg)
 
     def _update_step_status(self, sequence, step):
-        """Short progress line in the status box."""
+        """Short progress line in the status box and next to the Status label."""
         try:
             total_min = 0.0
             if self._sequence_start is not None:
@@ -3885,6 +3977,11 @@ class SSPDataAcquisitionWindow(Form):
             self._update_status("Seq '%s' step %d/%d - %s - %.1f min"
                                 % (sequence.name, self._sequence_step_index,
                                    self._sequence_steps_total, obs_str, total_min))
+            # Mirror the current step next to the "Status:" label so it stays
+            # visible while the status box keeps scrolling with messages.
+            self._set_step_label("%d/%d %s" % (self._sequence_step_index,
+                                               self._sequence_steps_total,
+                                               self._describe_step(step)))
         except Exception:
             pass
 

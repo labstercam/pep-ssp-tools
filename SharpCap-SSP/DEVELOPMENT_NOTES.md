@@ -382,6 +382,18 @@ executor on `SSPDataAcquisitionWindow` in `ssp_dataaq.py`. See
   **on top of** the resolved star/coords via `_offset_star`, so
   `GOTO, V, offset=0,0.05` = variable star + offset. Legacy `GOTO, OFFSET,dRA,dDec`
   / `GOTO, V,dRA,dDec` still parse but are normalised to `offset=`.
+- **`SKY`/`OFFSET` anchor** (`_last_goto_star`): a sky/offset step is taken
+  relative to the **star the mount last GOTO'd to**, not always the variable star
+  (fallback: the variable star before any star GOTO). `_step_goto` records the
+  un-offset base star via `_step_base_star` on a successful V/C/K or `ra`/`dec`
+  slew; the manual GOTO buttons record it too; a `SKY`/`OFFSET` step never moves
+  it; `_apply_target` / extinction selection clear it. So `GOTO, C` then
+  `SKY, offset=0,0.25` measures sky 0.25° from the comparison star.
+- **Current step on the main window**: while a sequence runs,
+  `_update_step_status` mirrors the running step next to the `Status:` label
+  (`_set_step_label` + `_describe_step` → `ssp_sequence._step_to_text`), e.g.
+  `Status: 3/12 SKY, label=SKYLAST, offset=0.25,0.25`; `run_sequence`'s `finally`
+  restores the bare `Status:`.
 - Missing `TARGET` objects: `missing_catalog_targets` warns (popup) when a `TARGET`
   step is added/edited, warns (non-blocking) on editor open / load, and the run
   pre-flight shows a 10 s `CountdownWarningDialog` (cancel aborts); `_step_target`

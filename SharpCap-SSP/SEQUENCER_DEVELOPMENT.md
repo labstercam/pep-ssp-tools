@@ -785,7 +785,14 @@ Maps a `GOTO`/`SKY` step to a `StarData` + a human label. A star reference
 (`d_ra_h`/`d_dec_deg`, written `offset=dRA,dDec` in the `.ssp` text and editor);
 the offset is applied **on top of** the resolved base via `_offset_star`, so
 `GOTO, V, offset=0,0.25` = variable star + offset. `GOTO, offset=0,0.25` / `SKY`
-with no explicit star offset from the variable star.
+with no explicit star offset from the **star the mount last slewed to** (the
+last GOTO target), falling back to the variable star before any star GOTO has
+happened — so a sky reading sits next to the star actually being measured, not
+always next to the variable star. The anchor (`_last_goto_star`) is set by
+`_step_goto` on a successful V/C/K or `ra`/`dec` slew (via `_step_base_star`,
+which returns the **un-offset** base star), is set by the manual GOTO buttons
+too, is **not** moved by a `SKY`/`OFFSET` step (a position is not a star) and is
+cleared when the target changes (`_apply_target`, extinction-star selection).
 
 ```python
 def _resolve_step_star(self, step):
@@ -859,8 +866,10 @@ this (`catalog_code = " "` when the object is a SKY label). Two placement modes:
 1. **At the current pointing** (no slew) — the simplest, and what most PEP
    observers use for a "sky last" reading at the target field:
    `SKY, label=SKYLAST, filter=V` → `take_reading("SKYLAST", " ", ...)`.
-2. **At an offset position** — build a pseudo-`StarData` from the current target
-   plus an RA/Dec delta, slew with `_slew_to_star`, then read.
+2. **At an offset position** — build a pseudo-`StarData` from the anchor star
+   (the star the mount last GOTO'd to, else the variable star) plus an RA/Dec
+   delta, slew with `_slew_to_star`, then read. A `SKY`/`OFFSET` step never
+   moves the anchor, so successive sky steps stay relative to the same star.
 
 ```python
 def _make_offset_star(self, d_ra_h, d_dec_deg, name="SKY-OFF"):
@@ -1294,7 +1303,8 @@ New methods on `SSPDataAcquisitionWindow` (`ssp_dataaq.py`):
 | `run_sequence(sequence)` | Execute a `PEPSequence` (entry point). |
 | `_run_step_list(steps, sequence)` | Dispatch steps (handles `REPEAT`). |
 | `_sequence_should_stop(sequence)` | Minutes / observations / abort / comm check. |
-| `_resolve_step_star(step)` | Map `V/C/K/SKY/OFFSET` (or `ra`/`dec`) **plus** an optional RA/Dec offset to a `StarData` + label. |
+| `_resolve_step_star(step)` | Map `V/C/K/SKY/OFFSET` (or `ra`/`dec`) **plus** an optional RA/Dec offset to a `StarData` + label. `SKY`/`OFFSET` anchor on `_last_goto_star` (fallback: the variable star). |
+| `_step_base_star(step)` | The **un-offset** star a GOTO step names (`V`/`C`/`K`/`ra`,`dec`), else `None`; used to set the `_last_goto_star` anchor. |
 | `_offset_star(base, d_ra_h, d_dec_deg, name)` | Build a pseudo-star offset from an arbitrary base star. |
 | `_make_offset_star(d_ra_h, d_dec_deg, name)` | Build an offset pseudo-star from the current target's variable star. |
 | `_make_star_from_radec(ra, dec, name)` | Build a pseudo-star from absolute RA/Dec. |
@@ -1404,6 +1414,8 @@ backward compatibility where they map cleanly (`COUNT` → `MEASURE`, `PAUSE` �
 | 2026-11-28 | Fixed: changing the editor **Kind** now clears the Value/Label/Params boxes, so values from the previous command no longer persist (and no longer sit greyed-out in a now-disabled box). `_on_kind_changed` clears them only on a real kind change; `_populate_fields` records the kind (`_last_kind`) so selecting a step does not wipe the fields it just filled. |
 | 2026-11-28 | Added **`Sequence → Load Sequence…`** (`_on_load_sequence` / `_load_sequence_by_name`) with a `SequencePickerDialog` listing saved sequences (and built-in templates); the chosen sequence becomes the current one, ready for **RUN SEQ**. |
 | 2026-11-28 | Added **PAUSE / RESUME** (`_on_pause_sequence` / `_sequence_wait_if_paused`): the button (and `Sequence → Pause Sequence`) toggles, the current step completes first, then the run holds between steps with the UI pumping. While paused the manual START/GOTO buttons are re-enabled (`_set_sequence_controls_running`) so SharpCap and the SSP interface stay usable; STOP ends the run. |
+| 2026-11-28 | Main-window **current-step display**: while a sequence runs, `_update_step_status` mirrors the running step next to the **Status:** label (`_set_step_label` / `_describe_step`, using `ssp_sequence._step_to_text`), so the step stays visible while the status box keeps scrolling; `run_sequence`'s `finally` clears it back to a bare `Status:`. The label is now the `self.status_label` attribute (with `AutoEllipsis`). |
+| 2026-11-28 | `SKY`/`OFFSET` steps now anchor their RA/Dec offset on the **star the mount last slewed to** (`_last_goto_star`) instead of always the variable star, falling back to the variable star before any star GOTO. The anchor is set by `_step_goto` on a successful star slew (via the new `_step_base_star`, which returns the un-offset base star) and by the manual GOTO buttons; a `SKY`/`OFFSET` step never moves it, and a new target (`_apply_target`, extinction-star selection) clears it. |
 
 
 

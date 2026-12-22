@@ -574,6 +574,17 @@ class _ExecTriple(object):
         self.check = k
 
 
+class _ExecLabel(object):
+    """Stand-in for the "Status:" Label (only .Text is touched)."""
+
+    def __init__(self, text=""):
+        self.Text = text
+        self.refresh_count = 0
+
+    def Refresh(self):
+        self.refresh_count += 1
+
+
 class _ExecWindow(object):
     """Fake window for the executor; real methods are bound by _make_exec_window."""
 
@@ -603,6 +614,9 @@ class _ExecWindow(object):
         self.updating_filter_combo = False
         self.calls = []
         self.statuses = []
+        # Status: label + the 'last GOTO' anchor used by SKY/OFFSET steps
+        self.status_label = _ExecLabel("Status:")
+        self._last_goto_star = None
 
     def _update_status(self, m):
         self.statuses.append(m)
@@ -666,9 +680,11 @@ _EXEC_METHODS = ('run_sequence', '_sequence_should_stop', '_sequence_wait_if_pau
                  '_run_step_list',
                  '_find_matching_end', '_step_goto', '_step_target', '_step_measure', '_step_sky',
                  '_step_filter', '_step_wait', '_step_wait_until', '_step_abort_if',
-                 '_resolve_step_star', '_make_offset_star', '_offset_star',
+                 '_resolve_step_star', '_step_base_star', '_make_offset_star',
+                 '_offset_star',
                  '_make_star_from_radec',
-                 '_current_alt_airmass', '_parse_utc_datetime', '_update_step_status')
+                 '_current_alt_airmass', '_parse_utc_datetime', '_update_step_status',
+                 '_describe_step', '_set_step_label', '_update_pause_controls')
 
 
 def _make_exec_window():
@@ -987,6 +1003,130 @@ def test_executor_sky():
         return True
     print("  ✗ sky call wrong: %s" % (last,))
     return False
+
+
+# --- Test 9b: SKY/OFFSET anchored on the last GOTO star -----------------------
+
+def test_executor_sky_offset_anchor():
+    print("\nTesting SKY/OFFSET offset anchor (last GOTO star)...")
+    if _has_engine() is None:
+        return True
+    try:
+        import ssp_sequence
+    except Exception as e:
+        print("  ⚠ skipped: " + str(e))
+        return True
+
+    w = _make_exec_window()
+    w.current_target = _ExecTriple(_ExecStar('VAR', 12.0, 30.0),
+                                   _ExecStar('COMP', 12.5, 30.0))
+    ok = True
+
+    # Before any GOTO the offset falls back to the variable star
+    s, _lab = w._resolve_step_star(ssp_sequence.SequenceStep(
+        'GOTO', star_ref='SKY', d_ra_h=0.25, d_dec_deg=0.0))
+    rh = s.ra_hours + s.ra_minutes / 60.0 + s.ra_seconds / 3600.0
+    if abs(rh - 12.25) < 1e-6:
+        print("  ✓ no prior GOTO -> offset from the variable star")
+    else:
+        print("  ✗ fallback wrong: RA=%s Dec=%s" % (rh, s.dec_degrees_decimal))
+        ok = False
+
+    # GOTO the comparison star -> the anchor becomes COMP
+    w._step_goto(ssp_sequence.SequenceStep('GOTO', star_ref='C'))
+    if w._last_goto_star is not None and w._last_goto_star.name == 'COMP':
+        print("  ✓ GOTO C set the anchor to the comparison star")
+    else:
+        print("  ✗ anchor after GOTO C: %r"
+              % (getattr(w._last_goto_star, 'name', None),))
+        ok = False
+
+    # A SKY offset step now offsets from COMP, not the variable star
+    s, _lab = w._resolve_step_star(ssp_sequence.SequenceStep(
+        'GOTO', star_ref='SKY', d_ra_h=0.25, d_dec_deg=0.0))
+    rh = s.ra_hours + s.ra_minutes / 60.0 + s.ra_seconds / 3600.0
+    if abs(rh - 12.75) < 1e-6:
+        print("  ✓ SKY offset is relative to the last GOTO star (COMP)")
+    else:
+        print("  ✗ anchored offset wrong: RA=%s Dec=%s"
+              % (rh, s.dec_degrees_decimal))
+        ok = False
+
+    # Running a SKY step must NOT move the anchor (a position is not a star)
+    w._step_sky(ssp_sequence.SequenceStep('SKY', label='SKYLAST',
+                                          d_ra_h=0.25, d_dec_deg=0.0))
+    if w._last_goto_star is not None and w._last_goto_star.name == 'COMP':
+        print("  ✓ a SKY offset step leaves the anchor on COMP")
+    else:
+        print("  ✗ anchor moved after SKY: %r"
+              % (getattr(w._last_goto_star, 'name', None),))
+        ok = False
+
+    # GOTO V + offset anchors on the un-shifted variable star
+    w._step_goto(ssp_sequence.SequenceStep('GOTO', star_ref='V',
+                                           d_ra_h=0.5, d_dec_deg=0.0))
+    if (w._last_goto_star is not None and w._last_goto_star.name == 'VAR'
+            and abs(w._last_goto_star.ra_hours - 12) < 1e-6):
+        print("  ✓ GOTO V + offset anchors on the un-shifted variable star")
+    else:
+        print("  ✗ V+offset anchor wrong: %r"
+              % (getattr(w._last_goto_star, 'name', None),))
+        ok = False
+    return ok
+
+
+# --- Test 9c: current step shown next to the Status: label --------------------
+
+def test_executor_step_status_label():
+    print("\nTesting current-step display next to the Status: label...")
+    if _has_engine() is None:
+        return True
+    try:
+        import ssp_sequence
+    except Exception as e:
+        print("  ⚠ skipped: " + str(e))
+        return True
+
+    w = _make_exec_window()
+    w.current_target = _ExecTriple(_ExecStar('VAR', 12.0, 30.0))
+    w._sequence_start = None
+    w._sequence_step_index = 3
+    w._sequence_steps_total = 7
+    w._sequence_obs_count = 2
+    seq = ssp_sequence.parse_ssp_text("GOTO, C\nMEASURE\n")
+    seq.name = 'demo'
+    step = ssp_sequence.SequenceStep('GOTO', star_ref='C')
+
+    w._update_step_status(seq, step)
+    text = w.status_label.Text
+    if text == 'Status: 3/7 GOTO, C':
+        print("  ✓ label shows 'Status: 3/7 GOTO, C'")
+    else:
+        print("  ✗ label text: %r" % (text,))
+        return False
+    if any('step 3/7' in s for s in w.statuses):
+        print("  ✓ status box still logs the progress line")
+    else:
+        print("  ✗ status box line missing: %s" % (w.statuses,))
+        return False
+
+    # A SKY step description includes the offset
+    sky = ssp_sequence.SequenceStep('SKY', label='SKYLAST',
+                                    d_ra_h=0.25, d_dec_deg=0.25)
+    if w._describe_step(sky) == 'SKY, label=SKYLAST, offset=0.25,0.25':
+        print("  ✓ SKY step description: %s" % w._describe_step(sky))
+    else:
+        print("  ✗ SKY description: %r" % (w._describe_step(sky),))
+        return False
+
+    # Clearing restores the bare label
+    w._set_step_label(None)
+    if w.status_label.Text == 'Status:':
+        print("  ✓ cleared back to 'Status:'")
+    else:
+        print("  ✗ clear failed: %r" % (w.status_label.Text,))
+        return False
+    return True
 
 
 # --- Test 10: standalone GOTO + headless -------------------------------------
@@ -1616,6 +1756,8 @@ def main():
         ("executor star resolution", test_executor_resolve_star),
         ("executor offset/RA-Dec math", test_executor_offset_math),
         ("executor sky reading", test_executor_sky),
+        ("executor SKY/OFFSET anchor", test_executor_sky_offset_anchor),
+        ("executor step status label", test_executor_step_status_label),
         ("executor GOTO standalone/headless", test_executor_goto_standalone),
         ("executor per-step plate_solve override", test_executor_plate_solve_override),
         ("RA/Dec offset formatting", test_coord_formatting),
