@@ -6,6 +6,10 @@ This guide will get you collecting photometry data in 5 minutes. It covers manua
 data collection, telescope **GOTO + plate-solve/sync**, and **automated sequence runs**
 (Var/Comp/Check/Sky) with silent autosave.
 
+> **Release ZIP layout:** the download ZIP places every file at the top level (no
+> separate `Python/` folder). A `Python\...` path below is the *source-checkout*
+> layout - in the extracted ZIP use the same file name at the top level.
+
 ---
 
 ## Installation
@@ -41,7 +45,7 @@ data collection, telescope **GOTO + plate-solve/sync**, and **automated sequence
 - Go to **Tools → Scripting Console**
 - Run:
   ```python
-  exec(open(r'C:\path\to\SharpCap-SSP\Python\main.py').read())
+  exec(open(r'C:\path\to\SharpCap-SSP\main.py').read())
   ```
 
 Done! All dependencies are included.
@@ -65,9 +69,9 @@ Done! All dependencies are included.
 **Daily Use:**
 - Double-click the **"SSP Photometer"** desktop icon
 - Application launches with SSP icon
-- Or double-click `Launch_SSP.bat` in the Python folder
+- Or double-click `Launch_SSP.bat` in the SharpCap-SSP folder
 
-**For detailed setup instructions, see [Python/SETUP.md](Python/SETUP.md)**
+**For detailed setup instructions, see [SETUP.md](SETUP.md)**
 
 ---
 

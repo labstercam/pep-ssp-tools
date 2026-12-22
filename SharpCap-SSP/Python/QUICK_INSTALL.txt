@@ -140,7 +140,8 @@ SharpCap-SSP/
 ├── ssp_dataaq.py                    - Data acquisition interface
 ├── ssp_comm.py                      - Serial communication
 ├── ssp_config.py                    - Configuration management
-├── ssp_dialogs.py                   - User dialogs
+├── ssp_dialogs.py                   - User dialogs (incl. sequence editor)
+├── ssp_sequence.py                  - Sequence model, .ssp/JSON I/O, templates
 ├── night_mode.py                    - Red screen mode
 ├── SSP.ico                          - Application icon
 ├── install.ps1                      - Dependency installer
@@ -172,8 +173,8 @@ For issues, questions, or feature requests:
 VERSION INFORMATION
 ============================================================
 
-SharpCap-SSP Version: 0.1.6
-Release Date: January 2026
+SharpCap-SSP Version: 0.2.0
+Release Date: November 2026
 Project: pep-ssp-tools
 
 License: See LICENSE file in repository

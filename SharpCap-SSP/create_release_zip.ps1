@@ -27,6 +27,8 @@ $files = @(
     "Python\test_sequence.py",
     "Python\ssp_quick_test.py",
     "Python\ssp_test_serial.py",
+    "Python\run_ipy_test.ps1",
+    "Python\TEST_README.md",
     "Python\System.IO.Ports.dll",
     "README.md",
     "QUICK_START.md",

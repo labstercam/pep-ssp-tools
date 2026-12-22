@@ -2,6 +2,11 @@
 
 SharpCap-SSP is a Python-based tool for integrating Optec SSP photometers with SharpCap astronomical imaging software.
 
+> **Release ZIP layout:** the download ZIP places every file at the top level of the
+> extracted folder (there is **no** separate `Python/` subfolder). Where the notes
+> below show a `Python\...` path, that is the *source-checkout* layout - in the
+> extracted ZIP use the same file name at the top level (e.g. `main.py`, `SSP.ico`).
+
 ---
 
 ## 📥 Quick Download
@@ -181,7 +186,7 @@ See [IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md) for technical details
 3. **Restart SharpCap:**
    - Close and reopen SharpCap
    - A **"PEP"** button with the SSP icon will appear in the SharpCap toolbar
-   - The button looks like: ![SSP Icon](Python/SSP.ico)
+   - The button looks like: ![SSP Icon](SSP.ico)
    - Click the PEP button to launch the SSP control window
 
 **Alternative - Manual Launch (without startup script):**
@@ -328,7 +333,7 @@ python ssp_test_serial.py [COM_PORT]
 - Timing verification
 - Optional 60-second continuous monitoring
 
-**See [Python/TEST_README.md](Python/TEST_README.md) for complete testing documentation.**
+**See [TEST_README.md](TEST_README.md) for complete testing documentation.**
 
 ## Usage
 

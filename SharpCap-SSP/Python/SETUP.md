@@ -2,6 +2,11 @@
 
 Complete setup instructions for running SharpCap-SSP.
 
+> **Release ZIP layout:** the download ZIP places every file at the top level (no
+> separate `Python/` folder). References below to "the Python folder" mean the
+> `SharpCap-SSP\Python` folder of a *source checkout*; in the extracted ZIP, use
+> the top-level folder that contains `main.py`.
+
 ---
 
 ## Table of Contents
@@ -561,9 +566,9 @@ You need to install `System.IO.Ports` for serial communication.
    dotnet --version
    ```
 
-2. Run the installation batch file:
+2. Run the installation script:
    ```powershell
-   .\install.bat
+   .\install.ps1
    ```
 
    Or manually:
